@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "rust/noron-native",
+    "rust/mai-backend",
+]
+resolver = "2"

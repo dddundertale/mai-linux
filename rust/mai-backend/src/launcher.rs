@@ -1,0 +1,1015 @@
+//! Native Rust game launcher backend (ports maimai-launcher.py core logic for SDEZ / SDGB).
+
+use crate::watchdog::{EventCallback, KeepaliveManager, NoronSession};
+use noron_native::probe::probe_devices;
+use noron_native::protocol::DeviceMode;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs as unix_fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const BASE_DIR: &str = "/mnt/data/maimai-linux";
+const CONFIG_PATH: &str = "/mnt/data/maimai-linux/config.toml";
+const BACKUP_SUFFIX: &str = ".maimai_launcher.bak";
+
+fn has_sinmai_process() -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(raw) = fs::read(entry.path().join("cmdline")) {
+            let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+            if lower.contains("sinmai.exe") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GameProfileInfo {
+    pub id: String,
+    pub path: String,
+    pub exists: bool,
+    pub writable: bool,
+    pub amdaemon_configs: Vec<String>,
+    pub sinmai_args: Vec<String>,
+    pub has_backups: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LaunchRequest {
+    pub profile: String,
+    pub mode: String, // "cab" | "debug"
+    pub borderless: bool,
+    pub virtual_aime: bool,
+    pub dummy_touch: bool,
+    pub wayland: bool,
+    pub proton_log: bool,
+    pub no_aquamai_patch: bool,
+    pub monitor: Option<i32>,
+    pub extra_args: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProtonVersionInfo {
+    pub name: String,
+    pub path: String,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LauncherState {
+    pub running: bool,
+    pub active_profile: Option<String>,
+    pub active_mode: Option<String>,
+    pub active_proton_dir: String,
+    pub proton_versions: Vec<ProtonVersionInfo>,
+    pub profiles: Vec<GameProfileInfo>,
+}
+
+struct RunningGame {
+    profile_dir: PathBuf,
+    am_pid: Option<u32>,
+    sinmai_pid: Option<u32>,
+    stop_requested: Arc<AtomicBool>,
+}
+
+pub struct GameLauncher {
+    state: Arc<Mutex<Option<RunningGame>>>,
+    active_meta: Arc<Mutex<Option<(String, String)>>>,
+}
+
+impl Default for GameLauncher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GameLauncher {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(None)),
+            active_meta: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn load_toml() -> Result<toml::Value, String> {
+        let raw = fs::read_to_string(CONFIG_PATH)
+            .map_err(|e| format!("读取 {CONFIG_PATH} 失败: {e}"))?;
+        toml::from_str::<toml::Value>(&raw).map_err(|e| format!("解析 {CONFIG_PATH} 失败: {e}"))
+    }
+
+    fn check_writable(dir: &Path) -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        let probe = dir.join(".maimai_write_test.tmp");
+        match fs::write(&probe, b"ok") {
+            Ok(_) => {
+                let _ = fs::remove_file(&probe);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn resolve_amdaemon_configs(pkg_dir: &Path, val: Option<&toml::Value>) -> Vec<String> {
+        if let Some(arr) = val.and_then(|v| v.as_array()) {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .filter(|name| pkg_dir.join(name).is_file())
+                .collect();
+            if !list.is_empty() {
+                return list;
+            }
+        }
+        let mut out = Vec::new();
+        for name in ["config_common.json", "config_server.json", "config_client.json"] {
+            if pkg_dir.join(name).is_file() {
+                out.push(name.to_string());
+            }
+        }
+        out
+    }
+
+    fn discover_proton_dirs(active_dir: &str) -> Vec<ProtonVersionInfo> {
+        let mut search_roots: Vec<PathBuf> = vec![
+            PathBuf::from("/usr/share/steam/compatibilitytools.d"),
+        ];
+        if let Ok(home) = std::env::var("HOME") {
+            let h = PathBuf::from(home);
+            search_roots.push(h.join(".local/share/Steam/compatibilitytools.d"));
+            search_roots.push(h.join(".local/share/Steam/steamapps/common"));
+        }
+
+        let mut list = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for root in search_roots {
+            let Ok(entries) = fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() || !p.join("proton").is_file() {
+                    continue;
+                }
+                let path_str = p.to_string_lossy().into_owned();
+                if !seen.insert(path_str.clone()) {
+                    continue;
+                }
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&path_str)
+                    .to_string();
+                let selected = path_str == active_dir;
+                list.push(ProtonVersionInfo {
+                    name,
+                    path: path_str,
+                    selected,
+                });
+            }
+        }
+        if !active_dir.is_empty() && !seen.contains(active_dir) {
+            list.insert(
+                0,
+                ProtonVersionInfo {
+                    name: Path::new(active_dir)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(active_dir)
+                        .to_string(),
+                    path: active_dir.to_string(),
+                    selected: true,
+                },
+            );
+        }
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    pub fn set_proton_dir(&self, new_dir: &str) -> Result<LauncherState, String> {
+        let p = Path::new(new_dir);
+        if !p.join("proton").is_file() {
+            return Err(format!("无效的 Proton 目录（缺少 proton 脚本）: {new_dir}"));
+        }
+        let raw = fs::read_to_string(CONFIG_PATH)
+            .map_err(|e| format!("读取 {CONFIG_PATH} 失败: {e}"))?;
+        let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut out_lines = Vec::new();
+        let mut in_runtime = false;
+        let mut replaced = false;
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                in_runtime = t == "[runtime]";
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if in_runtime && !t.starts_with('#') {
+                if let Some((k, _)) = t.split_once('=') {
+                    if k.trim() == "proton_dir" {
+                        out_lines.push(format!("proton_dir = \"{new_dir}\""));
+                        replaced = true;
+                        continue;
+                    }
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+        if !replaced {
+            return Err("config.toml 中未找到 [runtime] proton_dir".into());
+        }
+        let mut updated = out_lines.join(nl);
+        updated.push_str(nl);
+        fs::write(CONFIG_PATH, updated).map_err(|e| format!("写入 {CONFIG_PATH} 失败: {e}"))?;
+        self.list_profiles()
+    }
+
+    pub fn list_profiles(&self) -> Result<LauncherState, String> {
+        let cfg = Self::load_toml()?;
+        let active_proton_dir = cfg
+            .get("runtime")
+            .and_then(|r| r.get("proton_dir"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("/usr/share/steam/compatibilitytools.d/proton-ge-custom")
+            .to_string();
+        let proton_versions = Self::discover_proton_dirs(&active_proton_dir);
+
+        let mut profiles = Vec::new();
+        if let Some(table) = cfg.get("profiles").and_then(|v| v.as_table()) {
+            for (id, pval) in table {
+                let path_str = pval
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let pkg = PathBuf::from(&path_str);
+                let exists = pkg.join("Sinmai.exe").is_file() && pkg.join("amdaemon.exe").is_file();
+                let writable = exists && Self::check_writable(&pkg);
+                let amdaemon_configs = if exists {
+                    Self::resolve_amdaemon_configs(&pkg, pval.get("amdaemon_configs"))
+                } else {
+                    Vec::new()
+                };
+                let sinmai_args = pval
+                    .get("sinmai_args")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let has_backups = Self::find_backups(&pkg).is_empty() == false;
+
+                profiles.push(GameProfileInfo {
+                    id: id.clone(),
+                    path: path_str,
+                    exists,
+                    writable,
+                    amdaemon_configs,
+                    sinmai_args,
+                    has_backups,
+                });
+            }
+        }
+
+        let running = self.state.lock().map(|g| g.is_some()).unwrap_or(false);
+        let (active_profile, active_mode) = self
+            .active_meta
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .map(|(p, m)| (Some(p), Some(m)))
+            .unwrap_or((None, None));
+
+        Ok(LauncherState {
+            running,
+            active_profile,
+            active_mode,
+            active_proton_dir,
+            proton_versions,
+            profiles,
+        })
+    }
+
+    fn find_backups(pkg_dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let Ok(entries) = fs::read_dir(pkg_dir) else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(BACKUP_SUFFIX) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    fn backup_file(path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let bak = PathBuf::from(format!("{}{BACKUP_SUFFIX}", path.display()));
+        if !bak.exists() {
+            fs::copy(path, &bak).map_err(|e| format!("备份 {} 失败: {e}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_backups(pkg_dir: &Path) -> usize {
+        let mut count = 0;
+        for bak in Self::find_backups(pkg_dir) {
+            let orig_str = bak.to_string_lossy();
+            let orig = PathBuf::from(orig_str.trim_end_matches(BACKUP_SUFFIX));
+            if fs::rename(&bak, &orig).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn restore_profile(&self, profile_id: &str) -> Result<usize, String> {
+        let st = self.list_profiles()?;
+        let prof = st
+            .profiles
+            .into_iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| format!("未找到配置 {profile_id}"))?;
+        Ok(Self::restore_backups(Path::new(&prof.path)))
+    }
+
+    fn patch_ini_file(path: &Path, updates: &[(&str, &str, &str)]) -> Result<(), String> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut lines: Vec<String> = raw.lines().map(String::from).collect();
+
+        for &(target_sec, key, val) in updates {
+            let mut cur_sec = String::new();
+            let mut sec_end = None;
+            let mut replaced = false;
+            let mut found_sec = false;
+
+            for (i, line) in lines.iter_mut().enumerate() {
+                let t = line.trim();
+                if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+                    if found_sec && sec_end.is_none() {
+                        sec_end = Some(i);
+                    }
+                    cur_sec = t[1..t.len() - 1].trim().to_string();
+                    if cur_sec.eq_ignore_ascii_case(target_sec) {
+                        found_sec = true;
+                    }
+                    continue;
+                }
+                if cur_sec.eq_ignore_ascii_case(target_sec) && !t.starts_with(';') && !t.starts_with('#') {
+                    if let Some((k, _)) = t.split_once('=') {
+                        if k.trim().eq_ignore_ascii_case(key) {
+                            *line = format!("{key}={val}");
+                            replaced = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                if found_sec {
+                    let pos = sec_end.unwrap_or(lines.len());
+                    lines.insert(pos, format!("{key}={val}"));
+                } else {
+                    lines.push(format!("[{target_sec}]"));
+                    lines.push(format!("{key}={val}"));
+                }
+            }
+        }
+        let mut out = lines.join(nl);
+        out.push_str(nl);
+        fs::write(path, out).map_err(|e| e.to_string())
+    }
+
+    fn patch_aquamai_toml(path: &Path, updates: &[(&str, &str, &str)]) -> Result<(), String> {
+        if !path.is_file() {
+            return Ok(());
+        }
+        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut lines: Vec<String> = raw.lines().map(String::from).collect();
+
+        for &(target_sec, key, toml_val) in updates {
+            let mut cur_sec = String::new();
+            let mut sec_end = None;
+            let mut replaced = false;
+            let mut found_sec = false;
+
+            for (i, line) in lines.iter_mut().enumerate() {
+                let t = line.trim();
+                if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 && !t.starts_with("[[") {
+                    if found_sec && sec_end.is_none() {
+                        sec_end = Some(i);
+                    }
+                    cur_sec = t[1..t.len() - 1].trim().to_string();
+                    if cur_sec == target_sec {
+                        found_sec = true;
+                    }
+                    continue;
+                }
+                if cur_sec == target_sec && !t.starts_with('#') {
+                    if let Some((k, _)) = t.split_once('=') {
+                        if k.trim() == key {
+                            *line = format!("{key} = {toml_val}");
+                            replaced = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !replaced {
+                if found_sec {
+                    let pos = sec_end.unwrap_or(lines.len());
+                    lines.insert(pos, format!("{key} = {toml_val}"));
+                } else {
+                    lines.push(format!("[{target_sec}]"));
+                    lines.push(format!("{key} = {toml_val}"));
+                }
+            }
+        }
+        let mut out = lines.join(nl);
+        out.push_str(nl);
+        fs::write(path, out).map_err(|e| e.to_string())
+    }
+
+    fn sync_com_dosdevices(cfg: &toml::Value, pfx_dir: &Path) {
+        let dosdevices = pfx_dir.join("dosdevices");
+        let _ = fs::create_dir_all(&dosdevices);
+
+        if let Some(com_ports) = cfg
+            .get("hardware")
+            .and_then(|h| h.get("com_ports"))
+            .and_then(|c| c.as_table())
+        {
+            for (k, v) in com_ports {
+                if let Some(target) = v.as_str() {
+                    let link = dosdevices.join(k.to_ascii_lowercase());
+                    let _ = fs::remove_file(&link);
+                    let _ = unix_fs::symlink(target, &link);
+                }
+            }
+        }
+        for masked in ["com4", "com20"] {
+            let link = dosdevices.join(masked);
+            let _ = fs::remove_file(&link);
+        }
+    }
+
+    fn build_proton_env(cfg: &toml::Value, proton_log: bool) -> BTreeMap<String, String> {
+        let rt = cfg.get("runtime");
+        let steam_dir = rt
+            .and_then(|r| r.get("steam_dir"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("/home/ariyari/.local/share/Steam");
+        let compat_dir = rt
+            .and_then(|r| r.get("compat_data_dir"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("/mnt/data/maimai-linux/compatdata");
+        let overrides = rt
+            .and_then(|r| r.get("winedlloverrides"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("version=n,b");
+        let ia32cap = rt
+            .and_then(|r| r.get("openssl_ia32cap"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("~0x200000200000000");
+        let pipewire = rt
+            .and_then(|r| r.get("pipewire_latency"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("128/48000");
+
+        let mut env: BTreeMap<String, String> = std::env::vars().collect();
+        env.insert("STEAM_COMPAT_CLIENT_INSTALL_PATH".into(), steam_dir.into());
+        env.insert("STEAM_COMPAT_DATA_PATH".into(), compat_dir.into());
+        env.insert("WINEDLLOVERRIDES".into(), overrides.into());
+        env.insert("OPENSSL_ia32cap".into(), ia32cap.into());
+        env.insert("PIPEWIRE_LATENCY".into(), pipewire.into());
+        if proton_log {
+            env.insert("PROTON_LOG".into(), "1".into());
+            env.insert("PROTON_LOG_DIR".into(), format!("{BASE_DIR}/logs"));
+        }
+        if let Some(extra) = rt.and_then(|r| r.get("extra_env")).and_then(|v| v.as_table()) {
+            for (k, v) in extra {
+                if let Some(s) = v.as_str() {
+                    env.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        env
+    }
+
+    pub fn launch(
+        &self,
+        req: LaunchRequest,
+        noron: &NoronSession,
+        _keepalive: &KeepaliveManager,
+        emit: EventCallback,
+    ) -> Result<(), String> {
+        {
+            let guard = self.state.lock().map_err(|e| e.to_string())?;
+            if guard.is_some() {
+                return Err("游戏已经在运行中".into());
+            }
+        }
+
+        // Release Noron exclusive USB handle before launching the game.
+        if noron.is_connected() {
+            noron.disconnect();
+            emit(
+                "launcher_log",
+                serde_json::json!({ "line": "[准备] 已自动断开 Noron USB 占用，交还手台给游戏" }),
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+
+        let cfg = Self::load_toml()?;
+        let rt = cfg.get("runtime");
+        let proton_dir = rt
+            .and_then(|r| r.get("proton_dir"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("/usr/share/steam/compatibilitytools.d/proton-ge-custom");
+        let proton_script = PathBuf::from(proton_dir).join("proton");
+        if !proton_script.is_file() {
+            return Err(format!("找不到 Proton 脚本: {}", proton_script.display()));
+        }
+
+        let compat_dir = PathBuf::from(
+            rt.and_then(|r| r.get("compat_data_dir"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("/mnt/data/maimai-linux/compatdata"),
+        );
+        let pfx_dir = compat_dir.join("pfx");
+        if !pfx_dir.join("drive_c").is_dir() {
+            return Err("Proton Prefix 尚未初始化，请先运行 maimai-launcher.py init".into());
+        }
+
+        let prof_table = cfg
+            .get("profiles")
+            .and_then(|v| v.as_table())
+            .and_then(|t| t.get(&req.profile))
+            .ok_or_else(|| format!("未在 config.toml 中找到 profile '{}'", req.profile))?;
+        let pkg_str = prof_table
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "profile 缺少 path".to_string())?;
+        let pkg_dir = PathBuf::from(pkg_str);
+        if !pkg_dir.join("Sinmai.exe").is_file() || !pkg_dir.join("amdaemon.exe").is_file() {
+            return Err(format!("无效的游戏目录: {}", pkg_dir.display()));
+        }
+        if !Self::check_writable(&pkg_dir) {
+            return Err(format!("游戏目录不可写: {}", pkg_dir.display()));
+        }
+
+        let am_configs =
+            Self::resolve_amdaemon_configs(&pkg_dir, prof_table.get("amdaemon_configs"));
+        if am_configs.is_empty() {
+            return Err("未找到任何 amdaemon config_*.json".into());
+        }
+
+        let mut sinmai_args: Vec<String> = prof_table
+            .get("sinmai_args")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(m) = req.monitor {
+            sinmai_args.push("-monitor".into());
+            sinmai_args.push(m.to_string());
+        }
+        for tok in req.extra_args.split_whitespace() {
+            sinmai_args.push(tok.to_string());
+        }
+
+        let mut env = Self::build_proton_env(&cfg, req.proton_log);
+        if req.wayland {
+            env.insert("PROTON_ENABLE_WAYLAND".into(), "1".into());
+        }
+
+        Self::sync_com_dosdevices(&cfg, &pfx_dir);
+
+        // Apply temporary config patches.
+        let is_cab = req.mode == "cab";
+        let mut need_restore = false;
+        if is_cab {
+            Self::restore_backups(&pkg_dir);
+            if let Some(com3) = cfg
+                .get("hardware")
+                .and_then(|h| h.get("com_ports"))
+                .and_then(|c| c.get("com3"))
+                .and_then(|v| v.as_str())
+            {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while std::time::Instant::now() < deadline && !Path::new(com3).exists() {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if req.virtual_aime {
+                let p = pkg_dir.join("segatools.ini");
+                Self::backup_file(&p)?;
+                Self::patch_ini_file(&p, &[("AIME", "Enable", "1")])?;
+                need_restore = true;
+            }
+            if req.dummy_touch {
+                let p = pkg_dir.join("mai2.ini");
+                Self::backup_file(&p)?;
+                Self::patch_ini_file(&p, &[("AM", "DummyTouchPanel", "1")])?;
+                need_restore = true;
+            }
+            if req.borderless {
+                let p = pkg_dir.join("AquaMai.toml");
+                if p.is_file() {
+                    Self::backup_file(&p)?;
+                    Self::patch_aquamai_toml(
+                        &p,
+                        &[
+                            ("GameSystem.Window", "Windowed", "true"),
+                            ("GameSystem.Window", "Borderless", "true"),
+                        ],
+                    )?;
+                    need_restore = true;
+                }
+            }
+            let is_keyboard_mode = probe_devices()
+                .iter()
+                .any(|d| d.model.map(|m| m.mode == DeviceMode::Keyboard).unwrap_or(false));
+            if is_keyboard_mode {
+                let sega = pkg_dir.join("segatools.ini");
+                if sega.is_file() {
+                    Self::backup_file(&sega)?;
+                    Self::patch_ini_file(&sega, &[("io4", "Enable", "0")])?;
+                    need_restore = true;
+                }
+                let aq = pkg_dir.join("AquaMai.toml");
+                if aq.is_file() {
+                    Self::backup_file(&aq)?;
+                    Self::patch_aquamai_toml(
+                        &aq,
+                        &[
+                            ("GameSystem.KeyMap", "Disabled", "false"),
+                            ("GameSystem.KeyMap", "DisableIO4_1P", "true"),
+                            ("GameSystem.KeyMap", "DisableIO4_2P", "true"),
+                            ("GameSystem.KeyMap", "DisableIO4System", "true"),
+                            ("GameSystem.KeyMap", "DisableDebugInput", "false"),
+                        ],
+                    )?;
+                    need_restore = true;
+                }
+                emit("launcher_log", serde_json::json!({
+                    "line": "[配置] 检测到 ADX3 处于 Keyboard 模式，已临时关闭 IO4 并启用键盘映射"
+                }));
+            }
+        } else {
+            let mai2 = pkg_dir.join("mai2.ini");
+            Self::backup_file(&mai2)?;
+            Self::patch_ini_file(&mai2, &[("AM", "DummyTouchPanel", "1")])?;
+            let sega = pkg_dir.join("segatools.ini");
+            Self::backup_file(&sega)?;
+            Self::patch_ini_file(&sega, &[("io4", "Enable", "1"), ("aime", "Enable", "1")])?;
+            if !req.no_aquamai_patch {
+                let aq = pkg_dir.join("AquaMai.toml");
+                if aq.is_file() {
+                    Self::backup_file(&aq)?;
+                    Self::patch_aquamai_toml(
+                        &aq,
+                        &[
+                            ("GameSystem.Window", "Windowed", "true"),
+                            ("GameSystem.Window", "Width", "720"),
+                            ("GameSystem.Window", "Height", "1280"),
+                            ("GameSystem.ExteraMouseInput", "Disabled", "false"),
+                            ("GameSystem.KeyMap", "Disabled", "false"),
+                        ],
+                    )?;
+                }
+            }
+            need_restore = true;
+        }
+
+        let startup_delay = rt
+            .and_then(|r| r.get("amdaemon_startup_delay"))
+            .and_then(|v| v.as_float())
+            .unwrap_or(2.0);
+
+        let logs_dir = PathBuf::from(BASE_DIR).join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let am_log_path = logs_dir.join(format!("gui_{ts}_{}_amdaemon.log", req.profile));
+        let sinmai_log_path = logs_dir.join(format!("gui_{ts}_{}_sinmai.log", req.profile));
+
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = self.state.lock().map_err(|e| e.to_string())?;
+            *g = Some(RunningGame {
+                profile_dir: pkg_dir.clone(),
+                am_pid: None,
+                sinmai_pid: None,
+                stop_requested: Arc::clone(&stop_requested),
+            });
+        }
+        if let Ok(mut meta) = self.active_meta.lock() {
+            *meta = Some((req.profile.clone(), req.mode.clone()));
+        }
+
+        let state_arc = Arc::clone(&self.state);
+        let meta_arc = Arc::clone(&self.active_meta);
+        let emit_c = Arc::clone(&emit);
+
+        thread::spawn(move || {
+            let mut am_child: Option<Child> = None;
+            let mut sinmai_child: Option<Child> = None;
+
+            let emit_line = |msg: &str| {
+                emit_c("launcher_log", serde_json::json!({ "line": msg }));
+            };
+
+            emit_line(&format!(
+                "[启动] {} ({} 模式) -> {}",
+                req.profile,
+                req.mode,
+                pkg_dir.display()
+            ));
+
+            let tail_stop = Arc::new(AtomicBool::new(false));
+            let tail_flag = Arc::clone(&tail_stop);
+            let tail_am = am_log_path.clone();
+            let tail_sin = sinmai_log_path.clone();
+            let tail_emit = Arc::clone(&emit_c);
+            let tail_handle = thread::spawn(move || {
+                let mut pos_am: u64 = 0;
+                let mut pos_sin: u64 = 0;
+                let poll_file = |path: &Path, pos: &mut u64, tag: &str| {
+                    if let Ok(mut f) = fs::File::open(path) {
+                        if f.seek(SeekFrom::Start(*pos)).is_ok() {
+                            let mut chunk = String::new();
+                            if let Ok(n) = f.read_to_string(&mut chunk) {
+                                if n > 0 {
+                                    *pos += n as u64;
+                                    for line in chunk.lines() {
+                                        tail_emit(
+                                            "launcher_log",
+                                            serde_json::json!({ "line": format!("[{tag}] {line}") }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                while !tail_flag.load(Ordering::SeqCst) {
+                    poll_file(&tail_am, &mut pos_am, "amdaemon");
+                    poll_file(&tail_sin, &mut pos_sin, "Sinmai");
+                    thread::sleep(Duration::from_millis(250));
+                }
+                poll_file(&tail_am, &mut pos_am, "amdaemon");
+                poll_file(&tail_sin, &mut pos_sin, "Sinmai");
+            });
+
+            let mut am_cmd = Command::new("python3");
+            am_cmd
+                .arg(&proton_script)
+                .args(["runinprefix", "inject.exe", "-d", "-k", "mai2hook.dll", "amdaemon.exe", "-f", "-c"])
+                .args(&am_configs)
+                .current_dir(&pkg_dir)
+                .envs(&env)
+                .env("SteamGameId", "amdaemon");
+
+            if let Ok(f) = fs::File::create(&am_log_path) {
+                if let Ok(f2) = f.try_clone() {
+                    am_cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+                }
+            }
+
+            match am_cmd.spawn() {
+                Ok(ch) => {
+                    let pid = ch.id();
+                    if let Ok(mut g) = state_arc.lock() {
+                        if let Some(ref mut rg) = *g {
+                            rg.am_pid = Some(pid);
+                        }
+                    }
+                    am_child = Some(ch);
+                }
+                Err(e) => {
+                    emit_line(&format!("[错误] 启动 amdaemon 失败: {e}"));
+                }
+            }
+
+            thread::sleep(Duration::from_secs_f64(startup_delay));
+
+            if !stop_requested.load(Ordering::SeqCst) {
+                let com_fix = PathBuf::from(BASE_DIR).join("com_timeout_fix.dll");
+                let mut sinmai_cmd = Command::new("python3");
+                sinmai_cmd.arg(&proton_script).arg("runinprefix");
+
+                if is_cab && com_fix.is_file() && pkg_dir.join("inject.exe").is_file() {
+                    let win_dll = format!("Z:{}", com_fix.to_string_lossy().replace('/', "\\"));
+                    sinmai_cmd.args(["inject.exe", "-d", "-k", &win_dll, "Sinmai.exe"]);
+                } else {
+                    sinmai_cmd.arg("Sinmai.exe");
+                }
+                sinmai_cmd.args(&sinmai_args);
+                sinmai_cmd
+                    .current_dir(&pkg_dir)
+                    .envs(&env)
+                    .env("SteamGameId", "sinmai");
+
+                if let Ok(f) = fs::File::create(&sinmai_log_path) {
+                    if let Ok(f2) = f.try_clone() {
+                        sinmai_cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+                    }
+                }
+
+                if is_cab {
+                    let shim = PathBuf::from(BASE_DIR).join("libserial_tiocm_shim.so");
+                    if shim.is_file() {
+                        let prev = env.get("LD_PRELOAD").cloned().unwrap_or_default();
+                        let next = if prev.is_empty() {
+                            shim.to_string_lossy().into_owned()
+                        } else {
+                            format!("{}:{prev}", shim.display())
+                        };
+                        sinmai_cmd.env("LD_PRELOAD", next);
+                    }
+                }
+
+                match sinmai_cmd.spawn() {
+                    Ok(ch) => {
+                        let pid = ch.id();
+                        if let Ok(mut g) = state_arc.lock() {
+                            if let Some(ref mut rg) = *g {
+                                rg.sinmai_pid = Some(pid);
+                            }
+                        }
+                        sinmai_child = Some(ch);
+                    }
+                    Err(e) => {
+                        emit_line(&format!("[错误] 启动 Sinmai.exe 失败: {e}"));
+                    }
+                }
+            }
+
+            if let Some(ref mut ch) = sinmai_child {
+                let mut seen_sinmai = false;
+                let mut missing_ticks = 0u32;
+                let started_at = std::time::Instant::now();
+                loop {
+                    match ch.try_wait() {
+                        Ok(Some(st)) => {
+                            emit_line(&format!("[退出] Sinmai.exe 已退出 ({st})"));
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            emit_line(&format!("[退出] 等待 Sinmai.exe 失败: {e}"));
+                            break;
+                        }
+                    }
+                    if stop_requested.load(Ordering::SeqCst) {
+                        emit_line("[退出] 收到停止请求，正在清理游戏进程...");
+                        break;
+                    }
+                    if has_sinmai_process() {
+                        seen_sinmai = true;
+                        missing_ticks = 0;
+                    } else if seen_sinmai || started_at.elapsed() >= Duration::from_secs(10) {
+                        missing_ticks += 1;
+                        if missing_ticks >= 3 {
+                            emit_line("[退出] 检测到 Sinmai.exe 窗口已关闭，正在清理后台进程...");
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(250));
+                }
+            }
+
+            tail_stop.store(true, Ordering::SeqCst);
+            let _ = tail_handle.join();
+
+            // Kill wineserver first so Proton wrappers & amdaemon release handles immediately.
+            if let Some(ws) = proton_script
+                .parent()
+                .map(|p| p.join("files/bin/wineserver"))
+                .filter(|p| p.is_file())
+            {
+                let _ = Command::new(ws)
+                    .arg("-k")
+                    .env("WINEPREFIX", &pfx_dir)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            if let Some(ref mut ch) = sinmai_child {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            if let Some(ref mut am) = am_child {
+                let _ = am.kill();
+                let _ = am.wait();
+            }
+
+            if need_restore {
+                let restored = Self::restore_backups(&pkg_dir);
+                if restored > 0 {
+                    emit_line(&format!("[还原] 已自动还原 {restored} 个临时配置文件"));
+                }
+            }
+
+            if let Ok(mut g) = state_arc.lock() {
+                *g = None;
+            }
+            if let Ok(mut m) = meta_arc.lock() {
+                *m = None;
+            }
+            emit_c("launcher_stopped", serde_json::json!({}));
+        });
+
+        Ok(())
+    }
+
+    pub fn kill_game(&self) -> Result<(), String> {
+        let cfg = Self::load_toml()?;
+        let rt = cfg.get("runtime");
+        let proton_dir = rt
+            .and_then(|r| r.get("proton_dir"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("/usr/share/steam/compatibilitytools.d/proton-ge-custom");
+        let compat_dir = PathBuf::from(
+            rt.and_then(|r| r.get("compat_data_dir"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("/mnt/data/maimai-linux/compatdata"),
+        );
+        let pfx_dir = compat_dir.join("pfx");
+
+        if let Ok(g) = self.state.lock() {
+            if let Some(ref rg) = *g {
+                rg.stop_requested.store(true, Ordering::SeqCst);
+                if let Some(pid) = rg.sinmai_pid {
+                    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+                }
+                if let Some(pid) = rg.am_pid {
+                    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+                }
+            }
+        }
+
+        let ws = PathBuf::from(proton_dir).join("files/bin/wineserver");
+        if ws.is_file() {
+            let _ = Command::new(ws)
+                .arg("-k")
+                .env("WINEPREFIX", &pfx_dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GameLauncher {
+    fn drop(&mut self) {
+        let pkg_dir = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.profile_dir.clone()));
+        if pkg_dir.is_some() {
+            let _ = self.kill_game();
+            if let Some(dir) = pkg_dir {
+                Self::restore_backups(&dir);
+            }
+        }
+    }
+}

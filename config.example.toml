@@ -1,0 +1,36 @@
+# mai-linux configuration template
+# Copy to /mnt/data/maimai-linux/config.toml (or set MAI_CONFIG_PATH)
+
+[runtime]
+proton_dir = "/usr/share/steam/compatibilitytools.d/proton-ge-custom"
+steam_dir = "~/.local/share/Steam"
+compat_data_dir = "/mnt/data/maimai-linux/compatdata"
+winedlloverrides = "version=n,b"
+openssl_ia32cap = "~0x200000200000000"
+pipewire_latency = "128/48000"
+amdaemon_startup_delay = 2.0
+proton_log = false
+extra_env = { PROTON_ENABLE_HIDRAW = "0x0CA3/0x0021,0x2E3C/0x5750,0xF822/0x0148" }
+
+[hardware]
+enable_hidraw = true
+hidraw_devices = []
+
+[hardware.com_ports]
+com1 = "/dev/mai_aime"
+com3 = "/dev/mai_touch"
+com21 = "/dev/mai_led"
+
+[discovery]
+scan_roots = ["/mnt/D/SDEZ", "/mnt/D/SDGB", "/mnt/data"]
+max_depth = 3
+
+[profiles.sdez]
+path = "/path/to/SDEZ/Package"
+amdaemon_configs = ["config_common.json", "config_server.json", "config_client.json"]
+sinmai_args = []
+
+[profiles.sdgb]
+path = "/path/to/SDGB/Package"
+amdaemon_configs = "auto"
+sinmai_args = []
