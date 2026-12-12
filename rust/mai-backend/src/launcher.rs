@@ -30,9 +30,11 @@ fn has_sinmai_process() -> bool {
             continue;
         }
         if let Ok(raw) = fs::read(entry.path().join("cmdline")) {
-            let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
-            if lower.contains("sinmai.exe") {
-                return true;
+            if let Some(first_arg) = raw.split(|&b| b == 0).next() {
+                let exe = String::from_utf8_lossy(first_arg).to_ascii_lowercase();
+                if exe.ends_with("sinmai.exe") {
+                    return true;
+                }
             }
         }
     }
@@ -811,9 +813,13 @@ impl GameLauncher {
                     need_restore = true;
                 }
             }
-            let is_keyboard_mode = probe_devices()
+            let probed_devs = probe_devices();
+            let is_keyboard_mode = probed_devs
                 .iter()
                 .any(|d| d.model.map(|m| m.mode == DeviceMode::Keyboard).unwrap_or(false));
+            let is_hid_mode = probed_devs
+                .iter()
+                .any(|d| d.model.map(|m| m.mode == DeviceMode::Hid).unwrap_or(false));
             if is_keyboard_mode {
                 let sega = pkg_dir.join("segatools.ini");
                 if sega.is_file() {
@@ -838,6 +844,28 @@ impl GameLauncher {
                 }
                 emit("launcher_log", serde_json::json!({
                     "line": "[配置] 检测到 ADX3 处于 Keyboard 模式，已临时关闭 IO4 并启用键盘映射"
+                }));
+            } else if is_hid_mode {
+                let sega = pkg_dir.join("segatools.ini");
+                if sega.is_file() {
+                    Self::backup_file(&sega)?;
+                    Self::patch_ini_file(&sega, &[("io4", "Enable", "0")])?;
+                    need_restore = true;
+                }
+                let aq = pkg_dir.join("AquaMai.toml");
+                if aq.is_file() {
+                    Self::backup_file(&aq)?;
+                    Self::patch_aquamai_toml(
+                        &aq,
+                        &[
+                            ("GameSystem.AdxHidInput", "Disabled", "false"),
+                            ("GameSystem.AdxHidInput", "HotPlugSupport", "true"),
+                        ],
+                    )?;
+                    need_restore = true;
+                }
+                emit("launcher_log", serde_json::json!({
+                    "line": "[配置] 检测到 ADX3 处于 HID 模式，已临时启用 AquaMai [GameSystem.AdxHidInput]"
                 }));
             }
         } else {
