@@ -1,10 +1,10 @@
 # mai-linux configuration template
-# Copy to /mnt/data/maimai-linux/config.toml (or set MAI_CONFIG_PATH)
+# Copy to ~/.config/mai-linux/config.toml (or set MAI_CONFIG_PATH)
 
 [runtime]
 proton_dir = "/usr/share/steam/compatibilitytools.d/proton-ge-custom"
 steam_dir = "~/.local/share/Steam"
-compat_data_dir = "/mnt/data/maimai-linux/compatdata"
+compat_data_dir = "~/.local/share/mai-linux/compatdata"
 winedlloverrides = "version=n,b"
 openssl_ia32cap = "~0x200000200000000"
 pipewire_latency = "128/48000"

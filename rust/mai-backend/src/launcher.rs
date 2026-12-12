@@ -15,9 +15,49 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const BASE_DIR: &str = "/mnt/data/maimai-linux";
-const CONFIG_PATH: &str = "/mnt/data/maimai-linux/config.toml";
 const BACKUP_SUFFIX: &str = ".maimai_launcher.bak";
+
+fn home_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn data_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("MAI_DATA_DIR") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("mai-linux");
+        }
+    }
+    home_dir().join(".local/share/mai-linux")
+}
+
+fn config_path() -> PathBuf {
+    if let Ok(v) = std::env::var("MAI_CONFIG_PATH") {
+        if !v.trim().is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            return PathBuf::from(xdg).join("mai-linux/config.toml");
+        }
+    }
+    home_dir().join(".config/mai-linux/config.toml")
+}
+
+fn default_compat_dir() -> PathBuf {
+    data_dir().join("compatdata")
+}
+
+fn default_steam_dir() -> PathBuf {
+    home_dir().join(".local/share/Steam")
+}
 
 fn has_sinmai_process() -> bool {
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -235,15 +275,15 @@ impl GameLauncher {
     }
 
     fn ensure_config_exists() -> Result<(), String> {
-        let p = Path::new(CONFIG_PATH);
+        let p = config_path();
         if p.is_file() {
             return Ok(());
         }
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ariyari".into());
-        let steam_dir = format!("{home}/.local/share/Steam");
+        let steam_dir = default_steam_dir().to_string_lossy().into_owned();
+        let compat_dir = default_compat_dir().to_string_lossy().into_owned();
         let detected = Self::discover_proton_dirs("");
         let proton_dir = detected
             .first()
@@ -256,7 +296,7 @@ impl GameLauncher {
 [runtime]
 proton_dir = \"{proton_dir}\"
 steam_dir = \"{steam_dir}\"
-compat_data_dir = \"{BASE_DIR}/compatdata\"
+compat_data_dir = \"{compat_dir}\"
 winedlloverrides = \"version=n,b\"
 openssl_ia32cap = \"~0x200000200000000\"
 pipewire_latency = \"128/48000\"
@@ -274,14 +314,17 @@ com3 = \"/dev/mai_touch\"
 com21 = \"/dev/mai_led\"
 "
         );
-        fs::write(p, default_toml).map_err(|e| format!("创建默认配置 {CONFIG_PATH} 失败: {e}"))
+        fs::write(&p, default_toml)
+            .map_err(|e| format!("创建默认配置 {} 失败: {e}", p.display()))
     }
 
     fn load_toml() -> Result<toml::Value, String> {
         Self::ensure_config_exists()?;
-        let raw = fs::read_to_string(CONFIG_PATH)
-            .map_err(|e| format!("读取 {CONFIG_PATH} 失败: {e}"))?;
-        toml::from_str::<toml::Value>(&raw).map_err(|e| format!("解析 {CONFIG_PATH} 失败: {e}"))
+        let p = config_path();
+        let raw = fs::read_to_string(&p)
+            .map_err(|e| format!("读取 {} 失败: {e}", p.display()))?;
+        toml::from_str::<toml::Value>(&raw)
+            .map_err(|e| format!("解析 {} 失败: {e}", p.display()))
     }
 
     fn check_writable(dir: &Path) -> bool {
@@ -379,8 +422,10 @@ com21 = \"/dev/mai_led\"
         if !p.join("proton").is_file() {
             return Err(format!("无效的 Proton 目录（缺少 proton 脚本）: {new_dir}"));
         }
-        let raw = fs::read_to_string(CONFIG_PATH)
-            .map_err(|e| format!("读取 {CONFIG_PATH} 失败: {e}"))?;
+        Self::ensure_config_exists()?;
+        let cfg_p = config_path();
+        let raw = fs::read_to_string(&cfg_p)
+            .map_err(|e| format!("读取 {} 失败: {e}", cfg_p.display()))?;
         let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
         let mut out_lines = Vec::new();
         let mut in_runtime = false;
@@ -408,7 +453,8 @@ com21 = \"/dev/mai_led\"
         }
         let mut updated = out_lines.join(nl);
         updated.push_str(nl);
-        fs::write(CONFIG_PATH, updated).map_err(|e| format!("写入 {CONFIG_PATH} 失败: {e}"))?;
+        fs::write(&cfg_p, updated)
+            .map_err(|e| format!("写入 {} 失败: {e}", cfg_p.display()))?;
         self.list_profiles()
     }
 
@@ -442,8 +488,10 @@ com21 = \"/dev/mai_led\"
                 .collect()
         };
 
-        let raw = fs::read_to_string(CONFIG_PATH)
-            .map_err(|e| format!("读取 {CONFIG_PATH} 失败: {e}"))?;
+        Self::ensure_config_exists()?;
+        let cfg_p = config_path();
+        let raw = fs::read_to_string(&cfg_p)
+            .map_err(|e| format!("读取 {} 失败: {e}", cfg_p.display()))?;
         let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
         let sec_header = format!("[profiles.{profile_id}]");
         let mut out_lines = Vec::new();
@@ -488,7 +536,8 @@ com21 = \"/dev/mai_led\"
 
         let mut updated = out_lines.join(nl);
         updated.push_str(nl);
-        fs::write(CONFIG_PATH, updated).map_err(|e| format!("写入 {CONFIG_PATH} 失败: {e}"))?;
+        fs::write(&cfg_p, updated)
+            .map_err(|e| format!("写入 {} 失败: {e}", cfg_p.display()))?;
         self.list_profiles()
     }
 
@@ -874,14 +923,16 @@ com21 = \"/dev/mai_led\"
 
     fn build_proton_env(cfg: &toml::Value, proton_log: bool) -> BTreeMap<String, String> {
         let rt = cfg.get("runtime");
+        let steam_fallback = default_steam_dir().to_string_lossy().into_owned();
         let steam_dir = rt
             .and_then(|r| r.get("steam_dir"))
             .and_then(|v| v.as_str())
-            .unwrap_or("/home/ariyari/.local/share/Steam");
+            .unwrap_or(&steam_fallback);
+        let compat_fallback = default_compat_dir().to_string_lossy().into_owned();
         let compat_dir = rt
             .and_then(|r| r.get("compat_data_dir"))
             .and_then(|v| v.as_str())
-            .unwrap_or("/mnt/data/maimai-linux/compatdata");
+            .unwrap_or(&compat_fallback);
         let overrides = rt
             .and_then(|r| r.get("winedlloverrides"))
             .and_then(|v| v.as_str())
@@ -903,7 +954,10 @@ com21 = \"/dev/mai_led\"
         env.insert("PIPEWIRE_LATENCY".into(), pipewire.into());
         if proton_log {
             env.insert("PROTON_LOG".into(), "1".into());
-            env.insert("PROTON_LOG_DIR".into(), format!("{BASE_DIR}/logs"));
+            env.insert(
+                "PROTON_LOG_DIR".into(),
+                data_dir().join("logs").to_string_lossy().into_owned(),
+            );
         }
         if let Some(extra) = rt.and_then(|r| r.get("extra_env")).and_then(|v| v.as_table()) {
             for (k, v) in extra {
@@ -950,11 +1004,12 @@ com21 = \"/dev/mai_led\"
             return Err(format!("找不到 Proton 脚本: {}", proton_script.display()));
         }
 
-        let compat_dir = PathBuf::from(
-            rt.and_then(|r| r.get("compat_data_dir"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/mnt/data/maimai-linux/compatdata"),
-        );
+        let compat_dir = rt
+            .and_then(|r| r.get("compat_data_dir"))
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_compat_dir);
+        let _ = fs::create_dir_all(&compat_dir);
         let pfx_dir = compat_dir.join("pfx");
         if !pfx_dir.join("drive_c").is_dir() {
             return Err("Proton Prefix 尚未初始化，请先运行 maimai-launcher.py init".into());
@@ -1135,7 +1190,7 @@ com21 = \"/dev/mai_led\"
             .and_then(|v| v.as_float())
             .unwrap_or(2.0);
 
-        let logs_dir = PathBuf::from(BASE_DIR).join("logs");
+        let logs_dir = data_dir().join("logs");
         let _ = fs::create_dir_all(&logs_dir);
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1252,7 +1307,7 @@ com21 = \"/dev/mai_led\"
             thread::sleep(Duration::from_secs_f64(startup_delay));
 
             if !stop_requested.load(Ordering::SeqCst) {
-                let com_fix = PathBuf::from(BASE_DIR).join("com_timeout_fix.dll");
+                let com_fix = data_dir().join("com_timeout_fix.dll");
                 let mut sinmai_cmd = Command::new("python3");
                 sinmai_cmd.arg(&proton_script).arg("runinprefix");
 
@@ -1275,7 +1330,7 @@ com21 = \"/dev/mai_led\"
                 }
 
                 if is_cab {
-                    let shim = PathBuf::from(BASE_DIR).join("libserial_tiocm_shim.so");
+                    let shim = data_dir().join("libserial_tiocm_shim.so");
                     if shim.is_file() {
                         let prev = env.get("LD_PRELOAD").cloned().unwrap_or_default();
                         let next = if prev.is_empty() {
@@ -1388,11 +1443,12 @@ com21 = \"/dev/mai_led\"
             .and_then(|r| r.get("proton_dir"))
             .and_then(|v| v.as_str())
             .unwrap_or("/usr/share/steam/compatibilitytools.d/proton-ge-custom");
-        let compat_dir = PathBuf::from(
-            rt.and_then(|r| r.get("compat_data_dir"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("/mnt/data/maimai-linux/compatdata"),
-        );
+        let compat_dir = rt
+            .and_then(|r| r.get("compat_data_dir"))
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_compat_dir);
+        let _ = fs::create_dir_all(&compat_dir);
         let pfx_dir = compat_dir.join("pfx");
 
         if let Ok(g) = self.state.lock() {
