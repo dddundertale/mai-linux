@@ -292,8 +292,8 @@ ApplicationWindow {
             Image {
                 width: parent.width + 44
                 height: parent.height + 44
-                x: -22 - (themeParallax && !gameRunning ? pointerNormX * 16 : 0)
-                y: -22 - (themeParallax && !gameRunning ? pointerNormY * 12 : 0)
+                x: -22 - (themeParallax ? pointerNormX * 16 : 0)
+                y: -22 - (themeParallax ? pointerNormY * 12 : 0)
                 source: resolvedBgUrl
                 fillMode: Image.PreserveAspectCrop
                 smooth: true
@@ -322,7 +322,7 @@ ApplicationWindow {
     Item {
         id: snowLayer
         anchors.fill: parent
-        visible: themeSnow && !gameRunning
+        visible: themeSnow
         clip: true
 
         Repeater {

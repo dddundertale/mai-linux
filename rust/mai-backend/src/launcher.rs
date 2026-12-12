@@ -824,7 +824,7 @@ impl GameLauncher {
                 let sega = pkg_dir.join("segatools.ini");
                 if sega.is_file() {
                     Self::backup_file(&sega)?;
-                    Self::patch_ini_file(&sega, &[("io4", "Enable", "0")])?;
+                    Self::patch_ini_file(&sega, &[("io4", "Enable", "1")])?;
                     need_restore = true;
                 }
                 let aq = pkg_dir.join("AquaMai.toml");
@@ -843,13 +843,13 @@ impl GameLauncher {
                     need_restore = true;
                 }
                 emit("launcher_log", serde_json::json!({
-                    "line": "[配置] 检测到 ADX3 处于 Keyboard 模式，已临时关闭 IO4 并启用键盘映射"
+                    "line": "[配置] 检测到 ADX3 处于 Keyboard 模式，已启用虚拟 IO4 占位并启用 AquaMai 键盘映射"
                 }));
             } else if is_hid_mode {
                 let sega = pkg_dir.join("segatools.ini");
                 if sega.is_file() {
                     Self::backup_file(&sega)?;
-                    Self::patch_ini_file(&sega, &[("io4", "Enable", "0")])?;
+                    Self::patch_ini_file(&sega, &[("io4", "Enable", "1")])?;
                     need_restore = true;
                 }
                 let aq = pkg_dir.join("AquaMai.toml");
@@ -865,7 +865,7 @@ impl GameLauncher {
                     need_restore = true;
                 }
                 emit("launcher_log", serde_json::json!({
-                    "line": "[配置] 检测到 ADX3 处于 HID 模式，已临时启用 AquaMai [GameSystem.AdxHidInput]"
+                    "line": "[配置] 检测到 ADX3 处于 HID 模式，已启用虚拟 IO4 占位与 AquaMai [GameSystem.AdxHidInput]"
                 }));
             }
         } else {
