@@ -42,6 +42,35 @@ fn has_sinmai_process() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct StreamingAssetEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub path: String,
+    pub version: String,
+    pub item_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IniEntry {
+    pub key: String,
+    pub value: String,
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct IniSection {
+    pub section: String,
+    pub entries: Vec<IniEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct IniUpdate {
+    pub section: String,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct GameProfileInfo {
     pub id: String,
     pub path: String,
@@ -535,13 +564,143 @@ impl GameLauncher {
     }
 
     pub fn restore_profile(&self, profile_id: &str) -> Result<usize, String> {
+        let pkg = self.resolve_profile_dir(profile_id)?;
+        Ok(Self::restore_backups(&pkg))
+    }
+
+    fn resolve_profile_dir(&self, profile_id: &str) -> Result<PathBuf, String> {
         let st = self.list_profiles()?;
         let prof = st
             .profiles
             .into_iter()
             .find(|p| p.id == profile_id)
             .ok_or_else(|| format!("未找到配置 {profile_id}"))?;
-        Ok(Self::restore_backups(Path::new(&prof.path)))
+        Ok(PathBuf::from(prof.path))
+    }
+
+    pub fn list_streaming_assets(&self, profile_id: &str) -> Result<Vec<StreamingAssetEntry>, String> {
+        let pkg = self.resolve_profile_dir(profile_id)?;
+        let sa_dir = pkg.join("Sinmai_Data/StreamingAssets");
+        if !sa_dir.is_dir() {
+            return Err(format!("未找到目录: {}", sa_dir.display()));
+        }
+        let mut out = Vec::new();
+        let entries = fs::read_dir(&sa_dir).map_err(|e| e.to_string())?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = p.is_dir();
+            let mut version = String::new();
+            let mut item_count = 0usize;
+            if is_dir {
+                if let Ok(sub) = fs::read_dir(&p) {
+                    item_count = sub.count();
+                }
+                let dc = p.join("DataConfig.xml");
+                if dc.is_file() {
+                    if let Ok(xml) = fs::read_to_string(&dc) {
+                        if let Some((maj, min, rel)) = parse_version_xml(&xml) {
+                            let suffix = if rel >= 1 && rel <= 26 {
+                                format!("-{}", (b'A' + (rel as u8 - 1)) as char)
+                            } else {
+                                String::new()
+                            };
+                            version = format!("{maj}.{min:02}{suffix}");
+                        }
+                    }
+                }
+            }
+            out.push(StreamingAssetEntry {
+                name,
+                is_dir,
+                path: p.to_string_lossy().into_owned(),
+                version,
+                item_count,
+            });
+        }
+        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    pub fn read_segatools(&self, profile_id: &str) -> Result<Vec<IniSection>, String> {
+        let pkg = self.resolve_profile_dir(profile_id)?;
+        let path = pkg.join("segatools.ini");
+        if !path.is_file() {
+            return Err(format!("未找到 {}", path.display()));
+        }
+        let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let mut sections: Vec<IniSection> = Vec::new();
+        let mut cur_sec = String::new();
+        let mut pending_comment = String::new();
+
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                pending_comment.clear();
+                continue;
+            }
+            if t.starts_with(';') || t.starts_with('#') {
+                let c = t.trim_start_matches([';', '#', ' ']).trim();
+                if !c.is_empty() {
+                    if !pending_comment.is_empty() {
+                        pending_comment.push_str(" / ");
+                    }
+                    pending_comment.push_str(c);
+                }
+                continue;
+            }
+            if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+                cur_sec = t[1..t.len() - 1].trim().to_string();
+                pending_comment.clear();
+                if !sections.iter().any(|s| s.section.eq_ignore_ascii_case(&cur_sec)) {
+                    sections.push(IniSection {
+                        section: cur_sec.clone(),
+                        entries: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            if let Some((k, v)) = t.split_once('=') {
+                let key = k.trim().to_string();
+                let value = v.trim().to_string();
+                let sec_name = if cur_sec.is_empty() {
+                    "global".to_string()
+                } else {
+                    cur_sec.clone()
+                };
+                if let Some(sec) = sections.iter_mut().find(|s| s.section.eq_ignore_ascii_case(&sec_name)) {
+                    sec.entries.push(IniEntry {
+                        key,
+                        value,
+                        comment: std::mem::take(&mut pending_comment),
+                    });
+                } else {
+                    sections.push(IniSection {
+                        section: sec_name,
+                        entries: vec![IniEntry {
+                            key,
+                            value,
+                            comment: std::mem::take(&mut pending_comment),
+                        }],
+                    });
+                }
+            }
+        }
+        sections.retain(|s| !s.entries.is_empty());
+        Ok(sections)
+    }
+
+    pub fn write_segatools(&self, profile_id: &str, updates: &[IniUpdate]) -> Result<(), String> {
+        let pkg = self.resolve_profile_dir(profile_id)?;
+        let path = pkg.join("segatools.ini");
+        if !path.is_file() {
+            return Err(format!("未找到 {}", path.display()));
+        }
+        let pairs: Vec<(&str, &str, &str)> = updates
+            .iter()
+            .map(|u| (u.section.as_str(), u.key.as_str(), u.value.as_str()))
+            .collect();
+        Self::patch_ini_file(&path, &pairs)
     }
 
     fn patch_ini_file(path: &Path, updates: &[(&str, &str, &str)]) -> Result<(), String> {

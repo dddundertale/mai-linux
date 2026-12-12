@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtWidgets import QApplication, QFileDialog
 
@@ -169,6 +170,11 @@ class BackendBridge(QObject):
     def pickDirectory(self) -> str:
         path = QFileDialog.getExistingDirectory(None, "选择游戏目录 (Package)")
         return path or ""
+
+    @Slot(str)
+    def openFolder(self, path: str):
+        if path and Path(path).exists():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).resolve())))
 
     @Slot(str, result=str)
     def pickImageFile(self, title: str = "选择图片") -> str:

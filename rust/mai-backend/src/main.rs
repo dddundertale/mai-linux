@@ -1,7 +1,7 @@
 mod launcher;
 mod watchdog;
 
-use launcher::{GameLauncher, LaunchRequest};
+use launcher::{GameLauncher, IniUpdate, LaunchRequest};
 use noron_native::probe::probe_all;
 use noron_native::protocol::{
     decode_sensitivity_cfg, decode_sharecode, encode_sensitivity_cfg, encode_sharecode,
@@ -189,6 +189,36 @@ fn handle_rpc(cmd: &str, args: Value, state: &Arc<AppState>) -> Result<Value, St
                 .ok_or_else(|| "缺少 path".to_string())?;
             let st = state.launcher.add_profile_dir(path)?;
             serde_json::to_value(st).map_err(|e| e.to_string())
+        }
+        "launcher_list_streaming_assets" => {
+            let prof = args
+                .get("profile")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少 profile".to_string())?;
+            let items = state.launcher.list_streaming_assets(prof)?;
+            serde_json::to_value(items).map_err(|e| e.to_string())
+        }
+        "launcher_read_segatools" => {
+            let prof = args
+                .get("profile")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少 profile".to_string())?;
+            let secs = state.launcher.read_segatools(prof)?;
+            serde_json::to_value(secs).map_err(|e| e.to_string())
+        }
+        "launcher_write_segatools" => {
+            let prof = args
+                .get("profile")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少 profile".to_string())?;
+            let updates: Vec<IniUpdate> = serde_json::from_value(
+                args.get("updates")
+                    .cloned()
+                    .ok_or_else(|| "缺少 updates".to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            state.launcher.write_segatools(prof, &updates)?;
+            Ok(json!({ "ok": true }))
         }
         "noron_connect" => {
             let sn = args.get("serial").and_then(|v| v.as_str());

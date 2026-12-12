@@ -34,6 +34,12 @@ ApplicationWindow {
     property var profiles: []
     property var validProfiles: []
     property string selectedProfileId: ""
+    property var detailProfile: null
+    property var streamingAssets: []
+    property bool segatoolsOpen: false
+    property var segatoolsSections: []
+    property var segatoolsEdits: ({})
+    property string versionStatusMsg: ""
     property var protonVersions: []
     property string currentProton: ""
     property bool gameRunning: false
@@ -210,9 +216,75 @@ ApplicationWindow {
         if (chevronIcon) chevronIcon.requestPaint()
     }
 
+    function openVersionDetail(prof) {
+        detailProfile = prof
+        segatoolsOpen = false
+        streamingAssets = []
+        versionStatusMsg = ""
+        if (!prof || !prof.exists) return
+        rpc("launcher_list_streaming_assets", { profile: prof.id }, function(ok, data, err) {
+            if (ok && data) streamingAssets = data
+            else versionStatusMsg = "读取 StreamingAssets 失败: " + err
+        })
+    }
+
+    function openSegatoolsEditor() {
+        if (!detailProfile) return
+        segatoolsEdits = ({})
+        segatoolsSections = []
+        versionStatusMsg = ""
+        rpc("launcher_read_segatools", { profile: detailProfile.id }, function(ok, data, err) {
+            if (ok && data) {
+                segatoolsSections = data
+                segatoolsOpen = true
+            } else {
+                versionStatusMsg = "读取 segatools.ini 失败: " + err
+            }
+        })
+    }
+
+    function setSegatoolsVal(section, key, val) {
+        var next = Object.assign({}, segatoolsEdits)
+        next[section + "|" + key] = String(val)
+        segatoolsEdits = next
+    }
+
+    function saveSegatoolsEditor() {
+        if (!detailProfile) return
+        var updates = []
+        for (var k in segatoolsEdits) {
+            var idx = k.indexOf("|")
+            if (idx > 0) {
+                updates.push({
+                    section: k.slice(0, idx),
+                    key: k.slice(idx + 1),
+                    value: segatoolsEdits[k]
+                })
+            }
+        }
+        if (updates.length === 0) {
+            versionStatusMsg = "未做任何修改"
+            return
+        }
+        rpc("launcher_write_segatools", { profile: detailProfile.id, updates: updates }, function(ok, data, err) {
+            if (ok) {
+                versionStatusMsg = "已保存 " + updates.length + " 项修改到 segatools.ini"
+                segatoolsEdits = ({})
+                openSegatoolsEditor()
+                refreshState()
+            } else {
+                versionStatusMsg = "保存失败: " + err
+            }
+        })
+    }
+
     function switchTab(tab) {
         if (currentTab === tab) return
         if (tab !== "launch") drawerOpen = false
+        if (tab !== "versions") {
+            detailProfile = null
+            segatoolsOpen = false
+        }
         currentTab = tab
     }
 
@@ -613,37 +685,11 @@ ApplicationWindow {
                 }
             }
 
-            // Populated State: Top-right add button + side-by-side frosted-glass game cards
+            // Populated State: Open showcase + bottom-docked frosted-glass launch bar
             ColumnLayout {
                 anchors.fill: parent
                 spacing: 12
                 visible: validProfiles.length > 0
-
-                RowLayout {
-                    Layout.fillWidth: true
-                    Item { Layout.fillWidth: true }
-                    Rectangle {
-                        width: 126; height: 34; radius: 12
-                        color: addDirMa.containsMouse ? "#551e293b" : "#400f172a"
-                        border.color: addDirMa.containsMouse ? themeAccentBorder : "#33ffffff"
-                        border.width: 1
-                        Behavior on color { ColorAnimation { duration: 150 } }
-                        Text {
-                            anchors.centerIn: parent
-                            text: "+ 添加游戏目录"
-                            color: addDirMa.containsMouse ? themeAccentText : "#e2e8f0"
-                            font.pixelSize: 12
-                            font.bold: true
-                        }
-                        MouseArea {
-                            id: addDirMa
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: chooseGameDir()
-                        }
-                    }
-                }
 
                 // Keep upper & center viewport completely open so the background shines unobstructed
                 Item {
@@ -826,17 +872,19 @@ ApplicationWindow {
             Behavior on opacity { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
             Behavior on y { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
+            // Level 1: Version List
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 22
                 spacing: 14
+                visible: detailProfile === null
 
                 RowLayout {
                     Layout.fillWidth: true
                     Text { text: "版本设置"; color: "#f8fafc"; font.pixelSize: 20; font.bold: true }
                     Item { Layout.fillWidth: true }
-                    GlassButton { text: "+ 选择游戏目录"; onClicked: chooseGameDir() }
-                    GlassButton { text: "刷新"; onClicked: refreshState() }
+                    GlassButton { text: "+ 选择游戏目录"; accentColor: themeAccent; onClicked: chooseGameDir() }
+                    GlassButton { text: "刷新"; accentColor: themeAccent; onClicked: refreshState() }
                 }
 
                 ListView {
@@ -846,22 +894,56 @@ ApplicationWindow {
                     clip: true
                     model: profiles
                     delegate: Rectangle {
+                        property string logoUrl: backend.resolveGameLogo(modelData.game_id || modelData.id, modelData.version || "")
                         width: ListView.view.width
-                        height: 64
-                        radius: 14
-                        color: "#331e293b"
-                        border.color: modelData.exists ? "#4438bdf8" : "#33ef4444"
+                        height: 76
+                        radius: 16
+                        color: vItemMa.containsMouse ? "#481e293b" : "#33090d16"
+                        border.color: vItemMa.containsMouse ? themeAccentBorder : (modelData.exists ? "#33ffffff" : "#44ef4444")
+                        Behavior on color { ColorAnimation { duration: 140 } }
 
                         RowLayout {
                             anchors.fill: parent
                             anchors.margins: 14
-                            spacing: 12
+                            spacing: 14
+
+                            Item {
+                                width: 84; height: 48
+                                Image {
+                                    anchors.fill: parent
+                                    source: logoUrl
+                                    fillMode: Image.PreserveAspectFit
+                                    smooth: true
+                                    mipmap: true
+                                    visible: logoUrl !== ""
+                                }
+                                Text {
+                                    anchors.centerIn: parent
+                                    visible: logoUrl === ""
+                                    text: modelData.id.toUpperCase()
+                                    color: "#f8fafc"
+                                    font.bold: true
+                                }
+                            }
+
                             ColumnLayout {
                                 Layout.fillWidth: true
-                                Text {
-                                    text: modelData.id.toUpperCase() + (modelData.exists ? " (就绪)" : " (未找到 Sinmai/amdaemon)")
-                                    color: modelData.exists ? "#f8fafc" : "#fca5a5"
-                                    font.bold: true
+                                spacing: 3
+                                RowLayout {
+                                    spacing: 8
+                                    Text {
+                                        text: modelData.id.toUpperCase()
+                                        color: modelData.exists ? "#f8fafc" : "#fca5a5"
+                                        font.pixelSize: 15
+                                        font.bold: true
+                                    }
+                                    Text {
+                                        visible: !!modelData.display_version
+                                        text: modelData.display_version || ""
+                                        color: themeAccentText
+                                        font.pixelSize: 12
+                                        font.bold: true
+                                    }
                                 }
                                 Text {
                                     text: modelData.path
@@ -871,9 +953,272 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                 }
                             }
+
+                            Text {
+                                text: modelData.exists ? "详细设置 ›" : "目录无效"
+                                color: modelData.exists ? themeAccentText : "#fca5a5"
+                                font.pixelSize: 13
+                                font.bold: true
+                            }
+                        }
+
+                        MouseArea {
+                            id: vItemMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: openVersionDetail(modelData)
+                        }
+                    }
+                }
+            }
+
+            // Level 2A: Version Detail View (StreamingAssets + Open Folder + Edit segatools)
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 22
+                spacing: 12
+                visible: detailProfile !== null && !segatoolsOpen
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    GlassButton { text: "← 返回"; accentColor: themeAccent; onClicked: { detailProfile = null; versionStatusMsg = "" } }
+                    Text {
+                        text: detailProfile ? (detailProfile.id.toUpperCase() + (detailProfile.display_version ? ("  ·  " + detailProfile.display_version) : "")) : ""
+                        color: "#f8fafc"
+                        font.pixelSize: 18
+                        font.bold: true
+                    }
+                    Item { Layout.fillWidth: true }
+                    GlassButton {
+                        text: "打开游戏文件夹"
+                        accentColor: themeAccent
+                        onClicked: if (detailProfile) backend.openFolder(detailProfile.path)
+                    }
+                    GlassButton {
+                        text: "编辑 segatools.ini"
+                        accentColor: themeAccent
+                        onClicked: openSegatoolsEditor()
+                    }
+                    GlassButton {
+                        text: "还原临时配置"
+                        accentColor: themeAccent
+                        onClicked: if (detailProfile) rpc("launcher_restore", { profile: detailProfile.id }, function(ok, n) {
+                            versionStatusMsg = ok ? ("已还原 " + n + " 个临时配置") : "还原失败"
+                            refreshState()
+                        })
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        text: detailProfile ? ("StreamingAssets 内容:  " + detailProfile.path + "/Sinmai_Data/StreamingAssets") : ""
+                        color: "#94a3b8"
+                        font.pixelSize: 12
+                        elide: Text.ElideMiddle
+                        Layout.fillWidth: true
+                    }
+                    Text {
+                        visible: versionStatusMsg !== ""
+                        text: versionStatusMsg
+                        color: themeAccentText
+                        font.pixelSize: 12
+                    }
+                }
+
+                ListView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    spacing: 8
+                    clip: true
+                    model: streamingAssets
+                    delegate: Rectangle {
+                        width: ListView.view.width
+                        height: 50
+                        radius: 12
+                        color: "#33090d16"
+                        border.color: "#22ffffff"
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 12
+                            spacing: 10
+
+                            Rectangle {
+                                width: 44; height: 22; radius: 8
+                                color: modelData.is_dir ? themeAccentSoft : "#22ffffff"
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: modelData.is_dir ? "目录" : "文件"
+                                    color: modelData.is_dir ? themeAccentText : "#cbd5e1"
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                            }
+
+                            Text {
+                                text: modelData.name
+                                color: "#f8fafc"
+                                font.pixelSize: 13
+                                font.bold: modelData.is_dir
+                            }
+
+                            Rectangle {
+                                visible: !!modelData.version
+                                height: 22
+                                width: verTagTxt.implicitWidth + 14
+                                radius: 8
+                                color: "#3322c55e"
+                                Text {
+                                    id: verTagTxt
+                                    anchors.centerIn: parent
+                                    text: "Data " + modelData.version
+                                    color: "#4ade80"
+                                    font.pixelSize: 11
+                                    font.bold: true
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            Text {
+                                visible: modelData.is_dir
+                                text: modelData.item_count + " 项"
+                                color: "#94a3b8"
+                                font.pixelSize: 12
+                            }
+
                             GlassButton {
-                                text: "还原配置"
-                                onClicked: rpc("launcher_restore", { profile: modelData.id }, function() { refreshState() })
+                                text: "打开"
+                                implicitWidth: 64
+                                implicitHeight: 28
+                                accentColor: themeAccent
+                                onClicked: backend.openFolder(modelData.path)
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Level 2B: Graphical segatools.ini Editor
+            ColumnLayout {
+                anchors.fill: parent
+                anchors.margins: 22
+                spacing: 12
+                visible: detailProfile !== null && segatoolsOpen
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    GlassButton { text: "← 返回详情"; accentColor: themeAccent; onClicked: { segatoolsOpen = false; versionStatusMsg = "" } }
+                    Text {
+                        text: detailProfile ? (detailProfile.id.toUpperCase() + "  ·  segatools.ini") : "segatools.ini"
+                        color: "#f8fafc"
+                        font.pixelSize: 18
+                        font.bold: true
+                    }
+                    Item { Layout.fillWidth: true }
+                    Text {
+                        visible: versionStatusMsg !== ""
+                        text: versionStatusMsg
+                        color: themeAccentText
+                        font.pixelSize: 12
+                    }
+                    GlassButton {
+                        text: "保存修改"
+                        accentColor: themeAccent
+                        onClicked: saveSegatoolsEditor()
+                    }
+                }
+
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    clip: true
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                    ColumnLayout {
+                        width: versionsPage.width - 56
+                        spacing: 12
+
+                        Repeater {
+                            model: segatoolsSections
+                            delegate: Rectangle {
+                                property string secName: modelData.section
+                                Layout.fillWidth: true
+                                implicitHeight: secCol.implicitHeight + 24
+                                radius: 14
+                                color: "#33090d16"
+                                border.color: "#26ffffff"
+
+                                ColumnLayout {
+                                    id: secCol
+                                    anchors { left: parent.left; right: parent.right; top: parent.top; margins: 12 }
+                                    spacing: 8
+
+                                    Text {
+                                        text: "[" + secName + "]"
+                                        color: themeAccentText
+                                        font.pixelSize: 14
+                                        font.bold: true
+                                    }
+
+                                    Repeater {
+                                        model: modelData.entries
+                                        delegate: RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 12
+                                            property bool isBoolLike: (modelData.key.toLowerCase() === "enable" || modelData.key.toLowerCase().indexOf("enable") === 0) && (modelData.value === "0" || modelData.value === "1")
+
+                                            ColumnLayout {
+                                                Layout.preferredWidth: 230
+                                                spacing: 2
+                                                Text {
+                                                    text: modelData.key
+                                                    color: "#f8fafc"
+                                                    font.pixelSize: 13
+                                                    font.bold: true
+                                                }
+                                                Text {
+                                                    visible: !!modelData.comment
+                                                    text: modelData.comment
+                                                    color: "#94a3b8"
+                                                    font.pixelSize: 11
+                                                    wrapMode: Text.Wrap
+                                                    Layout.fillWidth: true
+                                                }
+                                            }
+
+                                            GlassCheckBox {
+                                                visible: isBoolLike
+                                                accentColor: themeAccent
+                                                text: checked ? "开启 (1)" : "关闭 (0)"
+                                                checked: modelData.value === "1"
+                                                onToggled: setSegatoolsVal(secName, modelData.key, checked ? "1" : "0")
+                                            }
+
+                                            TextField {
+                                                visible: !isBoolLike
+                                                Layout.fillWidth: true
+                                                implicitHeight: 34
+                                                text: modelData.value
+                                                color: "#f8fafc"
+                                                font.pixelSize: 13
+                                                background: Rectangle {
+                                                    radius: 10
+                                                    color: "#440f172a"
+                                                    border.color: parent.activeFocus ? themeAccent : "#33ffffff"
+                                                }
+                                                onTextEdited: setSegatoolsVal(secName, modelData.key, text)
+                                            }
+
+                                            Item { Layout.fillWidth: true; visible: isBoolLike }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
