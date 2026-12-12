@@ -921,6 +921,91 @@ com21 = \"/dev/mai_led\"
         }
     }
 
+    fn ensure_proton_prefix(
+        cfg: &toml::Value,
+        proton_script: &Path,
+        pfx_dir: &Path,
+        env: &BTreeMap<String, String>,
+        emit_line: &dyn Fn(&str),
+    ) -> Result<(), String> {
+        if pfx_dir.join("drive_c").is_dir() {
+            return Ok(());
+        }
+        emit_line("[初始化] 首次运行，正在自动初始化 Proton Prefix（约需 10-30 秒）...");
+        let status = Command::new("python3")
+            .arg(proton_script)
+            .args(["run", "cmd", "/c", "exit"])
+            .envs(env)
+            .env("SteamGameId", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("执行 Proton 初始化失败: {e}"))?;
+        if !status.success() && !pfx_dir.join("drive_c").is_dir() {
+            return Err(format!("Proton Prefix 初始化失败 (exit={status})"));
+        }
+        if !pfx_dir.join("drive_c").is_dir() {
+            return Err("Proton Prefix 初始化后未生成 drive_c，请检查 Proton 路径".into());
+        }
+
+        emit_line("[初始化] 正在配置串口映射与 HID 设备注册表...");
+        Self::sync_com_dosdevices(cfg, pfx_dir);
+
+        if let Some(com_ports) = cfg
+            .get("hardware")
+            .and_then(|h| h.get("com_ports"))
+            .and_then(|c| c.as_table())
+        {
+            for (k, v) in com_ports {
+                if let Some(target) = v.as_str() {
+                    let _ = Command::new("python3")
+                        .arg(proton_script)
+                        .args([
+                            "runinprefix",
+                            "reg",
+                            "add",
+                            r"HKLM\Software\Wine\Ports",
+                            "/v",
+                            &k.to_ascii_uppercase(),
+                            "/t",
+                            "REG_SZ",
+                            "/d",
+                            target,
+                            "/f",
+                        ])
+                        .envs(env)
+                        .env("SteamGameId", "0")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            }
+        }
+        let _ = Command::new("python3")
+            .arg(proton_script)
+            .args([
+                "runinprefix",
+                "reg",
+                "add",
+                r"HKLM\System\CurrentControlSet\Services\winebus",
+                "/v",
+                "DisableHidraw",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "0",
+                "/f",
+            ])
+            .envs(env)
+            .env("SteamGameId", "0")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        emit_line("[初始化] Proton Prefix 初始化完成，继续启动游戏...");
+        Ok(())
+    }
+
     fn build_proton_env(cfg: &toml::Value, proton_log: bool) -> BTreeMap<String, String> {
         let rt = cfg.get("runtime");
         let steam_fallback = default_steam_dir().to_string_lossy().into_owned();
@@ -1011,9 +1096,6 @@ com21 = \"/dev/mai_led\"
             .unwrap_or_else(default_compat_dir);
         let _ = fs::create_dir_all(&compat_dir);
         let pfx_dir = compat_dir.join("pfx");
-        if !pfx_dir.join("drive_c").is_dir() {
-            return Err("Proton Prefix 尚未初始化，请先运行 maimai-launcher.py init".into());
-        }
 
         let prof_table = cfg
             .get("profiles")
@@ -1060,7 +1142,9 @@ com21 = \"/dev/mai_led\"
             env.insert("PROTON_ENABLE_WAYLAND".into(), "1".into());
         }
 
-        Self::sync_com_dosdevices(&cfg, &pfx_dir);
+        if pfx_dir.join("drive_c").is_dir() {
+            Self::sync_com_dosdevices(&cfg, &pfx_dir);
+        }
 
         // Apply temporary config patches.
         let is_cab = req.mode == "cab";
@@ -1216,6 +1300,7 @@ com21 = \"/dev/mai_led\"
         let state_arc = Arc::clone(&self.state);
         let meta_arc = Arc::clone(&self.active_meta);
         let emit_c = Arc::clone(&emit);
+        let cfg_for_thread = cfg.clone();
 
         thread::spawn(move || {
             let mut am_child: Option<Child> = None;
@@ -1232,81 +1317,104 @@ com21 = \"/dev/mai_led\"
                 pkg_dir.display()
             ));
 
+            let init_ok = match Self::ensure_proton_prefix(
+                &cfg_for_thread,
+                &proton_script,
+                &pfx_dir,
+                &env,
+                &emit_line,
+            ) {
+                Ok(()) => {
+                    Self::sync_com_dosdevices(&cfg_for_thread, &pfx_dir);
+                    true
+                }
+                Err(e) => {
+                    emit_line(&format!("[错误] {e}"));
+                    false
+                }
+            };
+
             let tail_stop = Arc::new(AtomicBool::new(false));
-            let tail_flag = Arc::clone(&tail_stop);
-            let tail_am = am_log_path.clone();
-            let tail_sin = sinmai_log_path.clone();
-            let tail_emit = Arc::clone(&emit_c);
-            let tail_handle = thread::spawn(move || {
-                let mut pos_am: u64 = 0;
-                let mut pos_sin: u64 = 0;
-                let poll_file = |path: &Path, pos: &mut u64, tag: &str| {
-                    if let Ok(mut f) = fs::File::open(path) {
-                        if f.seek(SeekFrom::Start(*pos)).is_ok() {
-                            let mut chunk = String::new();
-                            if let Ok(n) = f.read_to_string(&mut chunk) {
-                                if n > 0 {
-                                    *pos += n as u64;
-                                    let lines: Vec<&str> = chunk.lines().collect();
-                                    let start = lines.len().saturating_sub(40);
-                                    let batched = lines[start..]
-                                        .iter()
-                                        .map(|l| format!("[{tag}] {l}"))
-                                        .collect::<Vec<_>>()
-                                        .join("\n");
-                                    if !batched.is_empty() {
-                                        tail_emit(
-                                            "launcher_log",
-                                            serde_json::json!({ "line": batched }),
-                                        );
+            let tail_handle = if init_ok && !stop_requested.load(Ordering::SeqCst) {
+                let tail_flag = Arc::clone(&tail_stop);
+                let tail_am = am_log_path.clone();
+                let tail_sin = sinmai_log_path.clone();
+                let tail_emit = Arc::clone(&emit_c);
+                Some(thread::spawn(move || {
+                    let mut pos_am: u64 = 0;
+                    let mut pos_sin: u64 = 0;
+                    let poll_file = |path: &Path, pos: &mut u64, tag: &str| {
+                        if let Ok(mut f) = fs::File::open(path) {
+                            if f.seek(SeekFrom::Start(*pos)).is_ok() {
+                                let mut chunk = String::new();
+                                if let Ok(n) = f.read_to_string(&mut chunk) {
+                                    if n > 0 {
+                                        *pos += n as u64;
+                                        let lines: Vec<&str> = chunk.lines().collect();
+                                        let start = lines.len().saturating_sub(40);
+                                        let batched = lines[start..]
+                                            .iter()
+                                            .map(|l| format!("[{tag}] {l}"))
+                                            .collect::<Vec<_>>()
+                                            .join("\n");
+                                        if !batched.is_empty() {
+                                            tail_emit(
+                                                "launcher_log",
+                                                serde_json::json!({ "line": batched }),
+                                            );
+                                        }
                                     }
                                 }
                             }
                         }
+                    };
+                    while !tail_flag.load(Ordering::SeqCst) {
+                        poll_file(&tail_am, &mut pos_am, "amdaemon");
+                        poll_file(&tail_sin, &mut pos_sin, "Sinmai");
+                        thread::sleep(Duration::from_millis(250));
                     }
-                };
-                while !tail_flag.load(Ordering::SeqCst) {
                     poll_file(&tail_am, &mut pos_am, "amdaemon");
                     poll_file(&tail_sin, &mut pos_sin, "Sinmai");
-                    thread::sleep(Duration::from_millis(250));
-                }
-                poll_file(&tail_am, &mut pos_am, "amdaemon");
-                poll_file(&tail_sin, &mut pos_sin, "Sinmai");
-            });
+                }))
+            } else {
+                None
+            };
 
-            let mut am_cmd = Command::new("python3");
-            am_cmd
-                .arg(&proton_script)
-                .args(["runinprefix", "inject.exe", "-d", "-k", "mai2hook.dll", "amdaemon.exe", "-f", "-c"])
-                .args(&am_configs)
-                .current_dir(&pkg_dir)
-                .envs(&env)
-                .env("SteamGameId", "amdaemon");
+            if init_ok && !stop_requested.load(Ordering::SeqCst) {
+                let mut am_cmd = Command::new("python3");
+                am_cmd
+                    .arg(&proton_script)
+                    .args(["runinprefix", "inject.exe", "-d", "-k", "mai2hook.dll", "amdaemon.exe", "-f", "-c"])
+                    .args(&am_configs)
+                    .current_dir(&pkg_dir)
+                    .envs(&env)
+                    .env("SteamGameId", "amdaemon");
 
-            if let Ok(f) = fs::File::create(&am_log_path) {
-                if let Ok(f2) = f.try_clone() {
-                    am_cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
-                }
-            }
-
-            match am_cmd.spawn() {
-                Ok(ch) => {
-                    let pid = ch.id();
-                    if let Ok(mut g) = state_arc.lock() {
-                        if let Some(ref mut rg) = *g {
-                            rg.am_pid = Some(pid);
-                        }
+                if let Ok(f) = fs::File::create(&am_log_path) {
+                    if let Ok(f2) = f.try_clone() {
+                        am_cmd.stdout(Stdio::from(f)).stderr(Stdio::from(f2));
                     }
-                    am_child = Some(ch);
                 }
-                Err(e) => {
-                    emit_line(&format!("[错误] 启动 amdaemon 失败: {e}"));
+
+                match am_cmd.spawn() {
+                    Ok(ch) => {
+                        let pid = ch.id();
+                        if let Ok(mut g) = state_arc.lock() {
+                            if let Some(ref mut rg) = *g {
+                                rg.am_pid = Some(pid);
+                            }
+                        }
+                        am_child = Some(ch);
+                    }
+                    Err(e) => {
+                        emit_line(&format!("[错误] 启动 amdaemon 失败: {e}"));
+                    }
                 }
+
+                thread::sleep(Duration::from_secs_f64(startup_delay));
             }
 
-            thread::sleep(Duration::from_secs_f64(startup_delay));
-
-            if !stop_requested.load(Ordering::SeqCst) {
+            if init_ok && !stop_requested.load(Ordering::SeqCst) {
                 let com_fix = data_dir().join("com_timeout_fix.dll");
                 let mut sinmai_cmd = Command::new("python3");
                 sinmai_cmd.arg(&proton_script).arg("runinprefix");
@@ -1393,7 +1501,9 @@ com21 = \"/dev/mai_led\"
             }
 
             tail_stop.store(true, Ordering::SeqCst);
-            let _ = tail_handle.join();
+            if let Some(h) = tail_handle {
+                let _ = h.join();
+            }
 
             // Kill wineserver first so Proton wrappers & amdaemon release handles immediately.
             if let Some(ws) = proton_script
