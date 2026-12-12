@@ -130,7 +130,7 @@ fn detect_game_id_and_version(pkg: &Path, profile_id: &str) -> (String, String, 
         let region_tag = match resolved_id.as_str() {
             "sdgb" => "CN",
             "sdga" => "EX",
-            _ => "JP",
+            _ => "",
         };
         let suffix = if rel >= 1 && rel <= 26 {
             format!("-{}", (b'A' + (rel as u8 - 1)) as char)
