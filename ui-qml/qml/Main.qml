@@ -189,21 +189,43 @@ ApplicationWindow {
         activeTheme = null
     }
 
+    property bool settingsLoaded: false
+
     function loadUiSettings() {
         try {
             var s = JSON.parse(backend.getUiSettingsJson())
             if (s.theme) themeId = s.theme
             if (s.customBgPath) customBgPath = s.customBgPath
             if (s.customLogoPath) customLogoPath = s.customLogoPath
+            if (s.optMode === "cab" || s.optMode === "debug") optMode = s.optMode
+            if (typeof s.optMonitor === "number" && s.optMonitor >= 1 && s.optMonitor <= 8) optMonitor = s.optMonitor
+            if (typeof s.optBorderless === "boolean") optBorderless = s.optBorderless
+            if (typeof s.optVirtualAime === "boolean") optVirtualAime = s.optVirtualAime
+            if (typeof s.optDummyTouch === "boolean") optDummyTouch = s.optDummyTouch
+            if (typeof s.optWayland === "boolean") optWayland = s.optWayland
+            if (typeof s.optProtonLog === "boolean") optProtonLog = s.optProtonLog
+            if (typeof s.optExtraArgs === "string") optExtraArgs = s.optExtraArgs
+            if (typeof s.selectedProfileId === "string" && s.selectedProfileId) selectedProfileId = s.selectedProfileId
         } catch (e) {}
         syncActiveTheme()
+        settingsLoaded = true
     }
 
     function saveUiSettings() {
+        if (!settingsLoaded) return
         backend.saveUiSettingsJson(JSON.stringify({
             theme: themeId,
             customBgPath: customBgPath,
-            customLogoPath: customLogoPath
+            customLogoPath: customLogoPath,
+            optMode: optMode,
+            optMonitor: optMonitor,
+            optBorderless: optBorderless,
+            optVirtualAime: optVirtualAime,
+            optDummyTouch: optDummyTouch,
+            optWayland: optWayland,
+            optProtonLog: optProtonLog,
+            optExtraArgs: optExtraArgs,
+            selectedProfileId: selectedProfileId
         }))
     }
 
@@ -791,9 +813,10 @@ ApplicationWindow {
                                             anchors.fill: parent
                                             hoverEnabled: true
                                             cursorShape: Qt.PointingHandCursor
-                                            onClicked: selectedProfileId = modelData.id
+                                            onClicked: { selectedProfileId = modelData.id; saveUiSettings() }
                                             onDoubleClicked: {
                                                 selectedProfileId = modelData.id
+                                                saveUiSettings()
                                                 launchGame(modelData.id)
                                             }
                                         }
@@ -1446,7 +1469,8 @@ ApplicationWindow {
                         GlassComboBox {
                             implicitWidth: 112
                             model: ["cab", "debug"]
-                            onCurrentTextChanged: optMode = currentText
+                            currentIndex: optMode === "debug" ? 1 : 0
+                            onActivated: { optMode = currentText; saveUiSettings() }
                         }
                     }
                     RowLayout {
@@ -1455,7 +1479,7 @@ ApplicationWindow {
                         GlassSpinBox {
                             implicitWidth: 108
                             from: 1; to: 8; value: optMonitor
-                            onValueChanged: optMonitor = value
+                            onValueModified: { optMonitor = value; saveUiSettings() }
                         }
                     }
                     RowLayout {
@@ -1466,6 +1490,12 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             model: protonVersions
                             textRole: "name"
+                            currentIndex: {
+                                for (var i = 0; i < protonVersions.length; i++) {
+                                    if (protonVersions[i].selected) return i
+                                }
+                                return 0
+                            }
                             onActivated: function(idx) {
                                 if (protonVersions[idx]) {
                                     rpc("launcher_set_proton", { path: protonVersions[idx].path }, function() { refreshState() })
@@ -1480,10 +1510,10 @@ ApplicationWindow {
                     columns: 4
                     uniformCellWidths: true
                     columnSpacing: 16
-                    GlassCheckBox { text: "无边框"; accentColor: themeAccent; checked: optBorderless; onToggled: optBorderless = checked }
-                    GlassCheckBox { text: "虚拟读卡器"; accentColor: themeAccent; checked: optVirtualAime; onToggled: optVirtualAime = checked }
-                    GlassCheckBox { text: "虚拟触摸"; accentColor: themeAccent; checked: optDummyTouch; onToggled: optDummyTouch = checked }
-                    GlassCheckBox { text: "Wayland"; accentColor: themeAccent; checked: optWayland; onToggled: optWayland = checked }
+                    GlassCheckBox { text: "无边框"; accentColor: themeAccent; checked: optBorderless; onToggled: { optBorderless = checked; saveUiSettings() } }
+                    GlassCheckBox { text: "虚拟读卡器"; accentColor: themeAccent; checked: optVirtualAime; onToggled: { optVirtualAime = checked; saveUiSettings() } }
+                    GlassCheckBox { text: "虚拟触摸"; accentColor: themeAccent; checked: optDummyTouch; onToggled: { optDummyTouch = checked; saveUiSettings() } }
+                    GlassCheckBox { text: "Wayland"; accentColor: themeAccent; checked: optWayland; onToggled: { optWayland = checked; saveUiSettings() } }
                 }
             }
         }

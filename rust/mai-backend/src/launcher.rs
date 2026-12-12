@@ -234,7 +234,51 @@ impl GameLauncher {
         }
     }
 
+    fn ensure_config_exists() -> Result<(), String> {
+        let p = Path::new(CONFIG_PATH);
+        if p.is_file() {
+            return Ok(());
+        }
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/ariyari".into());
+        let steam_dir = format!("{home}/.local/share/Steam");
+        let detected = Self::discover_proton_dirs("");
+        let proton_dir = detected
+            .first()
+            .map(|v| v.path.as_str())
+            .unwrap_or("/usr/share/steam/compatibilitytools.d/proton-ge-custom");
+        let default_toml = format!(
+            "\
+# mai-linux auto-generated configuration (fresh install)
+
+[runtime]
+proton_dir = \"{proton_dir}\"
+steam_dir = \"{steam_dir}\"
+compat_data_dir = \"{BASE_DIR}/compatdata\"
+winedlloverrides = \"version=n,b\"
+openssl_ia32cap = \"~0x200000200000000\"
+pipewire_latency = \"128/48000\"
+amdaemon_startup_delay = 2.0
+proton_log = false
+extra_env = {{ PROTON_ENABLE_HIDRAW = \"0x0CA3/0x0021,0x2E3C/0x5750,0xF822/0x0148\", PULSE_LATENCY_MSEC = \"10\", PIPEWIRE_QUANTUM = \"128/48000\", STAGING_AUDIO_PERIOD = \"26667\", STAGING_AUDIO_DURATION = \"100000\", DXVK_CONFIG = \"dxgi.maxFrameLatency=1;dxgi.syncInterval=0\", __GL_MaxFramesAllowed = \"1\" }}
+
+[hardware]
+enable_hidraw = true
+hidraw_devices = []
+
+[hardware.com_ports]
+com1 = \"/dev/mai_aime\"
+com3 = \"/dev/mai_touch\"
+com21 = \"/dev/mai_led\"
+"
+        );
+        fs::write(p, default_toml).map_err(|e| format!("创建默认配置 {CONFIG_PATH} 失败: {e}"))
+    }
+
     fn load_toml() -> Result<toml::Value, String> {
+        Self::ensure_config_exists()?;
         let raw = fs::read_to_string(CONFIG_PATH)
             .map_err(|e| format!("读取 {CONFIG_PATH} 失败: {e}"))?;
         toml::from_str::<toml::Value>(&raw).map_err(|e| format!("解析 {CONFIG_PATH} 失败: {e}"))
