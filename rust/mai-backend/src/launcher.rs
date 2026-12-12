@@ -915,10 +915,59 @@ com21 = \"/dev/mai_led\"
                 }
             }
         }
-        for masked in ["com4", "com20"] {
+        for (masked, target) in [
+            ("com4", "/dev/maimai_disabled_com4"),
+            ("com20", "/dev/maimai_disabled_com20"),
+        ] {
             let link = dosdevices.join(masked);
             let _ = fs::remove_file(&link);
+            let _ = unix_fs::symlink(target, &link);
         }
+    }
+
+    fn find_runtime_shim(filename: &str) -> Option<PathBuf> {
+        let direct = data_dir().join(filename);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        let mut plugin_roots: Vec<PathBuf> = Vec::new();
+        if let Ok(p) = std::env::var("MAI_LINUX_PLUGINS_DIR") {
+            if !p.trim().is_empty() {
+                plugin_roots.push(PathBuf::from(p));
+            }
+        }
+        plugin_roots.push(data_dir().join("plugins"));
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cur = exe.parent();
+            for _ in 0..4 {
+                if let Some(dir) = cur {
+                    let cand = dir.join("plugins");
+                    if cand.is_dir() {
+                        plugin_roots.push(cand);
+                        break;
+                    }
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+        for root in plugin_roots {
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let pdir = entry.path();
+                    if !pdir.is_dir() {
+                        continue;
+                    }
+                    for cand in [pdir.join("shims").join(filename), pdir.join(filename)] {
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn ensure_proton_prefix(
@@ -980,6 +1029,31 @@ com21 = \"/dev/mai_led\"
                         .status();
                 }
             }
+        }
+        for (masked, target) in [
+            ("COM4", "/dev/maimai_disabled_com4"),
+            ("COM20", "/dev/maimai_disabled_com20"),
+        ] {
+            let _ = Command::new("python3")
+                .arg(proton_script)
+                .args([
+                    "runinprefix",
+                    "reg",
+                    "add",
+                    r"HKLM\Software\Wine\Ports",
+                    "/v",
+                    masked,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    target,
+                    "/f",
+                ])
+                .envs(env)
+                .env("SteamGameId", "0")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
         let _ = Command::new("python3")
             .arg(proton_script)
@@ -1415,13 +1489,17 @@ com21 = \"/dev/mai_led\"
             }
 
             if init_ok && !stop_requested.load(Ordering::SeqCst) {
-                let com_fix = data_dir().join("com_timeout_fix.dll");
+                let com_fix = Self::find_runtime_shim("com_timeout_fix.dll");
                 let mut sinmai_cmd = Command::new("python3");
                 sinmai_cmd.arg(&proton_script).arg("runinprefix");
 
-                if is_cab && com_fix.is_file() && pkg_dir.join("inject.exe").is_file() {
-                    let win_dll = format!("Z:{}", com_fix.to_string_lossy().replace('/', "\\"));
-                    sinmai_cmd.args(["inject.exe", "-d", "-k", &win_dll, "Sinmai.exe"]);
+                if is_cab && pkg_dir.join("inject.exe").is_file() {
+                    if let Some(ref dll_path) = com_fix {
+                        let win_dll = format!("Z:{}", dll_path.to_string_lossy().replace('/', "\\"));
+                        sinmai_cmd.args(["inject.exe", "-d", "-k", &win_dll, "Sinmai.exe"]);
+                    } else {
+                        sinmai_cmd.arg("Sinmai.exe");
+                    }
                 } else {
                     sinmai_cmd.arg("Sinmai.exe");
                 }
@@ -1438,8 +1516,7 @@ com21 = \"/dev/mai_led\"
                 }
 
                 if is_cab {
-                    let shim = data_dir().join("libserial_tiocm_shim.so");
-                    if shim.is_file() {
+                    if let Some(shim) = Self::find_runtime_shim("libserial_tiocm_shim.so") {
                         let prev = env.get("LD_PRELOAD").cloned().unwrap_or_default();
                         let next = if prev.is_empty() {
                             shim.to_string_lossy().into_owned()
