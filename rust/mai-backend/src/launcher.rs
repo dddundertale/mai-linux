@@ -45,9 +45,73 @@ pub struct GameProfileInfo {
     pub path: String,
     pub exists: bool,
     pub writable: bool,
+    pub game_id: String,
+    pub version: String,
     pub amdaemon_configs: Vec<String>,
     pub sinmai_args: Vec<String>,
     pub has_backups: bool,
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    Some(xml[start..end].trim().to_string())
+}
+
+fn detect_game_id_and_version(pkg: &Path, profile_id: &str) -> (String, String) {
+    let mut game_id = None;
+    if let Ok(ini) = fs::read_to_string(pkg.join("segatools.ini")) {
+        for line in ini.lines() {
+            let t = line.trim();
+            if t.starts_with(';') || t.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = t.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("GameID") {
+                    let val = v.trim().to_ascii_lowercase();
+                    if matches!(val.as_str(), "sdez" | "sdga" | "sdgb") {
+                        game_id = Some(val);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let resolved_id = game_id.unwrap_or_else(|| {
+        let combined = format!("{} {}", profile_id, pkg.display()).to_ascii_lowercase();
+        if combined.contains("sdga") {
+            "sdga".to_string()
+        } else if combined.contains("sdgb") {
+            "sdgb".to_string()
+        } else {
+            "sdez".to_string()
+        }
+    });
+
+    let mut version = String::new();
+    for rel in [
+        "Sinmai_Data/StreamingAssets/A000/DataConfig.xml",
+        "Sinmai_Data/StreamingAssets/RomConfig.xml",
+    ] {
+        if let Ok(xml) = fs::read_to_string(pkg.join(rel)) {
+            if let Some(ver_start) = xml.find("<version>") {
+                let slice = &xml[ver_start..];
+                if let (Some(maj), Some(min)) = (
+                    extract_xml_tag(slice, "major"),
+                    extract_xml_tag(slice, "minor"),
+                ) {
+                    if let (Ok(m1), Ok(m2)) = (maj.parse::<u32>(), min.parse::<u32>()) {
+                        version = format!("{m1}.{m2:02}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (resolved_id, version)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -241,6 +305,86 @@ impl GameLauncher {
         self.list_profiles()
     }
 
+    pub fn add_profile_dir(&self, raw_dir: &str) -> Result<LauncherState, String> {
+        let p = Path::new(raw_dir);
+        let pkg_dir = if p.join("Sinmai.exe").is_file() && p.join("amdaemon.exe").is_file() {
+            p.to_path_buf()
+        } else if p.join("Package").join("Sinmai.exe").is_file()
+            && p.join("Package").join("amdaemon.exe").is_file()
+        {
+            p.join("Package")
+        } else {
+            return Err("所选目录（或其 Package 子目录）下未找到 Sinmai.exe 与 amdaemon.exe".into());
+        };
+
+        let pkg_str = pkg_dir.to_string_lossy().into_owned();
+        let lower = pkg_str.to_ascii_lowercase();
+        let profile_id = if lower.contains("sdez") {
+            "sdez".to_string()
+        } else if lower.contains("sdgb") {
+            "sdgb".to_string()
+        } else {
+            pkg_dir
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .or_else(|| pkg_dir.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("custom")
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c.to_ascii_lowercase() } else { '_' })
+                .collect()
+        };
+
+        let raw = fs::read_to_string(CONFIG_PATH)
+            .map_err(|e| format!("读取 {CONFIG_PATH} 失败: {e}"))?;
+        let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+        let sec_header = format!("[profiles.{profile_id}]");
+        let mut out_lines = Vec::new();
+        let mut in_target = false;
+        let mut found_sec = false;
+        let mut replaced_path = false;
+
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                if in_target && !replaced_path {
+                    out_lines.push(format!("path = \"{pkg_str}\""));
+                    replaced_path = true;
+                }
+                in_target = t == sec_header;
+                if in_target {
+                    found_sec = true;
+                }
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if in_target && !t.starts_with('#') {
+                if let Some((k, _)) = t.split_once('=') {
+                    if k.trim() == "path" {
+                        out_lines.push(format!("path = \"{pkg_str}\""));
+                        replaced_path = true;
+                        continue;
+                    }
+                }
+            }
+            out_lines.push(line.to_string());
+        }
+        if in_target && !replaced_path {
+            out_lines.push(format!("path = \"{pkg_str}\""));
+        } else if !found_sec {
+            out_lines.push(String::new());
+            out_lines.push(sec_header);
+            out_lines.push(format!("path = \"{pkg_str}\""));
+            out_lines.push("amdaemon_configs = \"auto\"".to_string());
+            out_lines.push("sinmai_args = []".to_string());
+        }
+
+        let mut updated = out_lines.join(nl);
+        updated.push_str(nl);
+        fs::write(CONFIG_PATH, updated).map_err(|e| format!("写入 {CONFIG_PATH} 失败: {e}"))?;
+        self.list_profiles()
+    }
+
     pub fn list_profiles(&self) -> Result<LauncherState, String> {
         let cfg = Self::load_toml()?;
         let active_proton_dir = cfg
@@ -277,12 +421,19 @@ impl GameLauncher {
                     })
                     .unwrap_or_default();
                 let has_backups = Self::find_backups(&pkg).is_empty() == false;
+                let (game_id, version) = if exists {
+                    detect_game_id_and_version(&pkg, id)
+                } else {
+                    (id.to_ascii_lowercase(), String::new())
+                };
 
                 profiles.push(GameProfileInfo {
                     id: id.clone(),
                     path: path_str,
                     exists,
                     writable,
+                    game_id,
+                    version,
                     amdaemon_configs,
                     sinmai_args,
                     has_backups,

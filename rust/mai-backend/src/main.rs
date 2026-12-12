@@ -182,6 +182,14 @@ fn handle_rpc(cmd: &str, args: Value, state: &Arc<AppState>) -> Result<Value, St
             let st = state.launcher.set_proton_dir(path)?;
             serde_json::to_value(st).map_err(|e| e.to_string())
         }
+        "launcher_add_dir" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少 path".to_string())?;
+            let st = state.launcher.add_profile_dir(path)?;
+            serde_json::to_value(st).map_err(|e| e.to_string())
+        }
         "noron_connect" => {
             let sn = args.get("serial").and_then(|v| v.as_str());
             let payload = state

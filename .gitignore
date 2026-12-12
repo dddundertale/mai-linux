@@ -20,3 +20,6 @@ venv/
 config.toml
 logs/
 compatdata/
+plugins/
+themes/
+assets/logos*/
