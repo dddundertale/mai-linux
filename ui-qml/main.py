@@ -180,6 +180,37 @@ class BackendBridge(QObject):
         )
         return path or ""
 
+    @Slot(result=str)
+    def pickCfgFile(self) -> str:
+        path, _ = QFileDialog.getOpenFileName(
+            None,
+            "导入 Noron 灵敏度配置",
+            str(Path.home()),
+            "Noron Config (*.cfg);;All Files (*)",
+        )
+        return path or ""
+
+    @Slot(result=str)
+    def saveCfgFile(self) -> str:
+        path, _ = QFileDialog.getSaveFileName(
+            None,
+            "导出 Noron 灵敏度配置",
+            str(Path.home() / "ADX_sensitivity.cfg"),
+            "Noron Config (*.cfg);;All Files (*)",
+        )
+        return path or ""
+
+    @Slot(str)
+    def copyToClipboard(self, text: str):
+        cb = QApplication.clipboard()
+        if cb:
+            cb.setText(text)
+
+    @Slot(result=str)
+    def getClipboardText(self) -> str:
+        cb = QApplication.clipboard()
+        return cb.text() if cb else ""
+
     @Slot(str, result=str)
     def fileToUrl(self, path: str) -> str:
         if not path:
