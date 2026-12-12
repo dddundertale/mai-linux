@@ -1,41 +1,33 @@
 # mai-linux
 
-Linux native launcher, ADX3/Noron controller toolkit, and Proton/Wine compatibility shims for `SDEZ` / `SDGB`.
+> **声明 / Notice**：本项目代码、界面与文档主要由 AI 生成与辅助编写，目前处于 Alpha 阶段，仅供学习与测试使用。
 
-## Directory Layout
+Linux 原生 `maimai DX`（`SDEZ` / `SDGA` / `SDGB`）启动器，采用 Rust 无界面后端 + PySide6 Qt Quick（QML）毛玻璃桌面界面。
 
-- `rust/noron-native/`: Native Linux `rusb` + serial library & CLI for ADX3 (IO4 / HID / Keyboard modes, sensitivity, touch delay, LED, 3.5s watchdog keepalive).
-- `rust/mai-backend/`: Headless Rust backend (`--stdio-rpc` JSON-RPC for UI frontends + direct CLI launcher `mai-backend sdez` / `mai-backend sdgb`).
-- `ui-qml/`: PySide6 Qt Quick (QML) frosted-glass launcher UI (sidebar, SDEZ/SDGB cards, collapsible advanced settings drawer, Noron monitor).
-- `shims/`: `serial_tiocm_shim.c` (`LD_PRELOAD` serial ioctl/VMIN shim) and `com_timeout_fix.c` (Wine PE64 DLL for `Sinmai.exe` serial timeouts & 18-byte read cap).
-- `udev/99-maimai.rules`: udev rules for ADX3 (`0ca3:0021`, `2e3c:5750`, `2e3c:5767/5768`), Aime reader (`f822:0148`), and LED board (`1a86:7523`).
-- `docs/NORON_PROTOCOL.md`: ADX3 USB/serial protocol reference.
-- `config.example.toml`: Configuration template.
+## 目录结构
 
-## Quick Start
+- `rust/mai-backend/`：无界面 Rust 后端（`--stdio-rpc` JSON-RPC 供前端调用，也支持 `mai-backend sdez` / `mai-backend sdgb` 无界面 CLI 快捷启动）。
+- `ui-qml/`：PySide6 Qt Quick（QML）毛玻璃启动器界面，支持：
+  - 底部悬浮启动栏与版本透明 Logo 自动识别（`image/`）；
+  - 启动页折叠式「高级启动设置」抽屉；
+  - 左侧边栏切页动画；
+  - 本地插件系统（`plugins/`，默认不内置，已加入 `.gitignore`）；
+  - 本地主题系统（`themes/`，支持自定义壁纸、左上角 Logo、主题色、反向视差与下雪特效，已加入 `.gitignore`）。
+- `config.example.toml`：配置文件模板。
 
-1. **Install udev rules**:
-   ```bash
-   sudo cp udev/99-maimai.rules /etc/udev/rules.d/
-   sudo udevadm control --reload-rules && sudo udevadm trigger
-   ```
+## 快速开始
 
-2. **Build Rust workspace**:
+1. **编译 Rust 后端**：
    ```bash
    cargo build --release
    ```
 
-3. **Build shims** (into your runtime directory, e.g. `/mnt/data/maimai-linux`):
-   ```bash
-   make -C shims
-   ```
-
-4. **Run headless CLI** (no UI):
+2. **无界面 CLI 快捷启动**：
    ```bash
    ./target/release/mai-backend sdez --monitor 2
    ```
 
-5. **Run QML UI** (requires `PySide6`):
+3. **启动 QML 图形界面**（需安装 `PySide6`）：
    ```bash
    python3 ui-qml/main.py
    ```
