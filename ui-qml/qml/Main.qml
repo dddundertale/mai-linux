@@ -10,20 +10,35 @@ ApplicationWindow {
     minimumWidth: 920
     minimumHeight: 600
     visible: true
-    title: "mai-linux 启动器"
+    title: "mai-linux"
     color: "#090d16"
 
-    property int currentTab: 0 // 0: Home, 1: Noron, 2: Hardware & Logs
+    // Built-in tabs: "launch", "versions", "settings"; or "plugin:<id>"
+    property string currentTab: "launch"
     property bool drawerOpen: false
+    property string themeId: "default"
+    property var themes: []
+    property var activeTheme: null
+    property string customBgPath: ""
+    property string customLogoPath: ""
+    property string resolvedBgUrl: customBgPath ? backend.fileToUrl(customBgPath) : (activeTheme ? activeTheme.bgUrl : "")
+    property string resolvedLogoUrl: customLogoPath ? backend.fileToUrl(customLogoPath) : (activeTheme ? activeTheme.logoUrl : "")
+    property color themeAccent: activeTheme ? activeTheme.accent : "#38bdf8"
+    property color themeAccentSoft: activeTheme ? activeTheme.accentSoft : "#3838bdf8"
+    property color themeAccentBorder: activeTheme ? activeTheme.accentBorder : "#8038bdf8"
+    property color themeAccentText: activeTheme ? activeTheme.accentText : "#7dd3fc"
+    property bool themeParallax: activeTheme ? !!activeTheme.parallax : false
+    property bool themeSnow: activeTheme ? !!activeTheme.snow : false
+    property real pointerNormX: 0.0
+    property real pointerNormY: 0.0
     property var profiles: []
+    property var validProfiles: []
+    property string selectedProfileId: ""
     property var protonVersions: []
     property string currentProton: ""
     property bool gameRunning: false
     property string runningProfile: ""
-    property bool noronConnected: false
-    property var pressedKeys: []
-    property var touchingZones: []
-    property string touchSerialText: "触摸串口: 未连接"
+    property var plugins: []
     property string logBuffer: ""
     property var pendingCallbacks: ({})
 
@@ -37,6 +52,8 @@ ApplicationWindow {
     property bool optProtonLog: false
     property string optExtraArgs: ""
 
+    signal pluginEvent(string name, var payload)
+
     function rpc(cmd, argsObj, cb) {
         var rid = backend.callRpc(cmd, JSON.stringify(argsObj || {}))
         if (rid > 0 && cb) {
@@ -46,14 +63,41 @@ ApplicationWindow {
         }
     }
 
+    function reloadPlugins() {
+        try {
+            plugins = JSON.parse(backend.getPluginsJson()) || []
+        } catch (e) {
+            plugins = []
+        }
+    }
+
     function refreshState() {
         rpc("launcher_state", {}, function(ok, data, err) {
             if (!ok || !data) return
             profiles = data.profiles || []
+            validProfiles = profiles.filter(function(p) { return !!p.exists })
+            if (validProfiles.length > 0) {
+                var existsCur = validProfiles.some(function(p) { return p.id === selectedProfileId })
+                if (!existsCur) selectedProfileId = validProfiles[0].id
+            } else {
+                selectedProfileId = ""
+            }
             protonVersions = data.proton_versions || []
             currentProton = data.current_proton || ""
             gameRunning = !!data.running
             runningProfile = data.running_profile || ""
+        })
+    }
+
+    function chooseGameDir() {
+        var dir = backend.pickDirectory()
+        if (!dir) return
+        rpc("launcher_add_dir", { path: dir }, function(ok, data, err) {
+            if (ok) {
+                refreshState()
+            } else {
+                logBuffer += "[错误] " + err + "\n"
+            }
         })
     }
 
@@ -99,135 +143,376 @@ ApplicationWindow {
                 logBuffer += (p.line || "") + "\n"
             } else if (name === "launcher_stopped") {
                 refreshState()
-            } else if (name === "noron_keys") {
-                pressedKeys = p.keys || []
-            } else if (name === "noron_touch") {
-                touchingZones = p.zones || []
-            } else if (name === "noron_touch_status") {
-                touchSerialText = p.connected
-                    ? ("触摸串口: 已连接 (" + (p.port || "") + ")")
-                    : ("触摸串口: 未连接" + (p.error ? " (" + p.error + ")" : ""))
-            } else if (name === "noron_error") {
-                noronConnected = false
-                logBuffer += "[Noron 断开] " + (p.message || "") + "\n"
+            } else {
+                pluginEvent(name, p)
             }
         }
     }
 
-    Component.onCompleted: refreshState()
+    function reloadThemes() {
+        try {
+            themes = JSON.parse(backend.getThemesJson()) || []
+        } catch (e) {
+            themes = []
+        }
+        syncActiveTheme()
+    }
 
-    // Dynamic ambient background layer (source for real-time frosted glass)
+    function syncActiveTheme() {
+        if (themeId === "default") {
+            activeTheme = null
+            return
+        }
+        for (var i = 0; i < themes.length; i++) {
+            if (themes[i].id === themeId) {
+                activeTheme = themes[i]
+                return
+            }
+        }
+        activeTheme = null
+    }
+
+    function loadUiSettings() {
+        try {
+            var s = JSON.parse(backend.getUiSettingsJson())
+            if (s.theme) themeId = s.theme
+            if (s.customBgPath) customBgPath = s.customBgPath
+            if (s.customLogoPath) customLogoPath = s.customLogoPath
+        } catch (e) {}
+        syncActiveTheme()
+    }
+
+    function saveUiSettings() {
+        backend.saveUiSettingsJson(JSON.stringify({
+            theme: themeId,
+            customBgPath: customBgPath,
+            customLogoPath: customLogoPath
+        }))
+    }
+
+    function setTheme(id) {
+        themeId = id
+        customBgPath = ""
+        customLogoPath = ""
+        syncActiveTheme()
+        saveUiSettings()
+        if (chevronIcon) chevronIcon.requestPaint()
+    }
+
+    function switchTab(tab) {
+        if (currentTab === tab) return
+        if (tab !== "launch") drawerOpen = false
+        currentTab = tab
+    }
+
+    Component.onCompleted: {
+        reloadThemes()
+        loadUiSettings()
+        reloadPlugins()
+        refreshState()
+    }
+
+    // Non-blocking pointer tracker for opposite-direction background parallax
+    HoverHandler {
+        target: root.contentItem
+        onPointChanged: {
+            if (root.width > 0 && root.height > 0) {
+                pointerNormX = (point.position.x / root.width) * 2.0 - 1.0
+                pointerNormY = (point.position.y / root.height) * 2.0 - 1.0
+            }
+        }
+    }
+
+    // Dynamic ambient background layer
     Item {
         id: bgLayer
         anchors.fill: parent
+        clip: true
 
-        Rectangle {
+        // Default theme background (unchanged)
+        Item {
             anchors.fill: parent
-            gradient: Gradient {
-                GradientStop { position: 0.0; color: "#0b1120" }
-                GradientStop { position: 0.55; color: "#111c38" }
-                GradientStop { position: 1.0; color: "#1a1033" }
+            visible: resolvedBgUrl === ""
+
+            Rectangle {
+                anchors.fill: parent
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: "#0b1120" }
+                    GradientStop { position: 0.55; color: "#111c38" }
+                    GradientStop { position: 1.0; color: "#1a1033" }
+                }
+            }
+
+            Rectangle {
+                width: 480; height: 480; radius: 240
+                color: "#38bdf8"
+                opacity: 0.36
+                x: 120; y: 50
+                SequentialAnimation on x {
+                    loops: Animation.Infinite
+                    NumberAnimation { to: 280; duration: 7000; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: 120; duration: 7000; easing.type: Easing.InOutSine }
+                }
+            }
+            Rectangle {
+                width: 540; height: 540; radius: 270
+                color: "#a855f7"
+                opacity: 0.34
+                x: root.width - 540; y: root.height - 480
+                SequentialAnimation on y {
+                    loops: Animation.Infinite
+                    NumberAnimation { to: root.height - 580; duration: 8500; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: root.height - 480; duration: 8500; easing.type: Easing.InOutSine }
+                }
+            }
+            Rectangle {
+                width: 360; height: 360; radius: 180
+                color: "#f472b6"
+                opacity: 0.24
+                x: root.width * 0.42; y: 120
             }
         }
 
-        // Animated glowing orbs behind frosted glass
-        Rectangle {
-            id: orb1
-            width: 460; height: 460; radius: 230
-            color: "#38bdf8"
-            opacity: 0.22
-            x: 140; y: 60
-            SequentialAnimation on x {
-                loops: Animation.Infinite
-                NumberAnimation { to: 260; duration: 7000; easing.type: Easing.InOutSine }
-                NumberAnimation { to: 140; duration: 7000; easing.type: Easing.InOutSine }
+        // Custom theme background (subtle opposite-direction parallax + dark scrim)
+        Item {
+            anchors.fill: parent
+            visible: resolvedBgUrl !== ""
+
+            Image {
+                width: parent.width + 44
+                height: parent.height + 44
+                x: -22 - (themeParallax ? pointerNormX * 16 : 0)
+                y: -22 - (themeParallax ? pointerNormY * 12 : 0)
+                source: resolvedBgUrl
+                fillMode: Image.PreserveAspectCrop
+                smooth: true
+                mipmap: true
+                Behavior on x { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+                Behavior on y { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+            }
+            Rectangle {
+                anchors.fill: parent
+                color: "#580c0a09"
             }
         }
-        Rectangle {
-            id: orb2
-            width: 520; height: 520; radius: 260
-            color: "#a855f7"
-            opacity: 0.20
-            x: root.width - 540; y: root.height - 460
-            SequentialAnimation on y {
-                loops: Animation.Infinite
-                NumberAnimation { to: root.height - 560; duration: 8500; easing.type: Easing.InOutSine }
-                NumberAnimation { to: root.height - 460; duration: 8500; easing.type: Easing.InOutSine }
+
+        // Subtle snowfall overlay for themes with snow: true
+        Canvas {
+            id: snowCanvas
+            anchors.fill: parent
+            visible: themeSnow
+            property var flakes: []
+            property real tick: 0
+
+            function initFlakes() {
+                var arr = []
+                for (var i = 0; i < 38; i++) {
+                    arr.push({
+                        x: Math.random() * Math.max(root.width, 1120),
+                        y: Math.random() * Math.max(root.height, 700),
+                        r: 1.4 + Math.random() * 2.6,
+                        vy: 0.35 + Math.random() * 0.65,
+                        vx: (Math.random() - 0.5) * 0.25,
+                        phase: Math.random() * Math.PI * 2,
+                        alpha: 0.22 + Math.random() * 0.40
+                    })
+                }
+                flakes = arr
+            }
+
+            Component.onCompleted: initFlakes()
+
+            Timer {
+                interval: 33
+                running: snowCanvas.visible && root.visible
+                repeat: true
+                onTriggered: {
+                    snowCanvas.tick += 0.03
+                    var w = snowCanvas.width
+                    var h = snowCanvas.height
+                    for (var i = 0; i < snowCanvas.flakes.length; i++) {
+                        var f = snowCanvas.flakes[i]
+                        f.y += f.vy
+                        f.x += f.vx + Math.sin(snowCanvas.tick + f.phase) * 0.22
+                        if (f.y > h + 6) { f.y = -6; f.x = Math.random() * w }
+                        if (f.x < -6) f.x = w + 6
+                        if (f.x > w + 6) f.x = -6
+                    }
+                    snowCanvas.requestPaint()
+                }
+            }
+
+            onPaint: {
+                var ctx = getContext("2d")
+                ctx.reset()
+                for (var i = 0; i < flakes.length; i++) {
+                    var f = flakes[i]
+                    ctx.beginPath()
+                    ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2)
+                    ctx.fillStyle = "rgba(255, 250, 245, " + f.alpha.toFixed(2) + ")"
+                    ctx.fill()
+                }
             }
         }
     }
 
-    // Real-time GPU blur over bgLayer
     MultiEffect {
         id: blurredBg
         anchors.fill: bgLayer
         source: bgLayer
         blurEnabled: true
         blurMax: 64
-        blur: 0.85
+        blur: 0.92
         visible: false
     }
 
-    // Left slim sidebar
-    Rectangle {
+    // Left slim sidebar: circular logo, 启动游戏, 版本设置, 应用设置, [loaded plugins...], bottom 退出
+    GlassPanel {
         id: sidebar
         anchors { left: parent.left; top: parent.top; bottom: parent.bottom; margins: 14 }
-        width: 72
+        width: 82
         radius: 20
-        color: "#80111827"
-        border.color: "#33ffffff"
-        border.width: 1
+        blurSource: blurredBg
+        tintColor: "#700f172a"
+        borderColor: "#38ffffff"
 
         ColumnLayout {
             anchors.fill: parent
             anchors.margins: 10
-            spacing: 12
+            spacing: 10
 
-            // Circular App Emblem
-            Rectangle {
+            // Top Circular App Logo
+            Item {
                 Layout.alignment: Qt.AlignHCenter
-                width: 46; height: 46; radius: 23
-                gradient: Gradient {
-                    GradientStop { position: 0.0; color: "#38bdf8" }
-                    GradientStop { position: 1.0; color: "#818cf8" }
+                width: 48; height: 48
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 24
+                    visible: resolvedLogoUrl === ""
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: "#38bdf8" }
+                        GradientStop { position: 1.0; color: "#818cf8" }
+                    }
+                    Text {
+                        anchors.centerIn: parent
+                        text: "M"
+                        color: "#090d16"
+                        font.pixelSize: 20
+                        font.bold: true
+                    }
                 }
-                Text {
-                    anchors.centerIn: parent
-                    text: "M"
-                    color: "#090d16"
-                    font.pixelSize: 20
-                    font.bold: true
+
+                Item {
+                    anchors.fill: parent
+                    visible: resolvedLogoUrl !== ""
+
+                    Rectangle {
+                        id: topLogoMask
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        radius: 22
+                        visible: false
+                        layer.enabled: true
+                    }
+
+                    Image {
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        source: resolvedLogoUrl
+                        fillMode: Image.PreserveAspectCrop
+                        smooth: true
+                        mipmap: true
+                        layer.enabled: true
+                        layer.effect: MultiEffect {
+                            maskEnabled: true
+                            maskSource: topLogoMask
+                            maskThresholdMin: 0.5
+                            maskSpreadAtMin: 1.0
+                        }
+                    }
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 24
+                        color: "transparent"
+                        border.color: themeAccent
+                        border.width: 2
+                    }
                 }
             }
 
             Repeater {
                 model: [
-                    { label: "主页", idx: 0 },
-                    { label: "Noron", idx: 1 },
-                    { label: "日志", idx: 2 }
+                    { label: "启动游戏", tab: "launch" },
+                    { label: "版本设置", tab: "versions" },
+                    { label: "应用设置", tab: "settings" }
                 ]
                 delegate: Rectangle {
                     Layout.fillWidth: true
-                    height: 46
+                    height: 44
                     radius: 12
-                    color: currentTab === modelData.idx ? "#3838bdf8" : (navMa.containsMouse ? "#1affffff" : "transparent")
-                    border.color: currentTab === modelData.idx ? "#8038bdf8" : "transparent"
+                    color: currentTab === modelData.tab ? themeAccentSoft : (navMa.containsMouse ? "#1affffff" : "transparent")
+                    border.color: currentTab === modelData.tab ? themeAccentBorder : "transparent"
                     border.width: 1
-                    Behavior on color { ColorAnimation { duration: 150 } }
+                    scale: navMa.pressed ? 0.95 : 1.0
+                    Behavior on color { ColorAnimation { duration: 160 } }
+                    Behavior on border.color { ColorAnimation { duration: 160 } }
+                    Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
 
                     Text {
                         anchors.centerIn: parent
                         text: modelData.label
-                        color: currentTab === modelData.idx ? "#7dd3fc" : "#cbd5e1"
+                        color: currentTab === modelData.tab ? themeAccentText : "#cbd5e1"
                         font.pixelSize: 12
-                        font.bold: currentTab === modelData.idx
+                        font.bold: currentTab === modelData.tab
                     }
                     MouseArea {
                         id: navMa
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: currentTab = modelData.idx
+                        onClicked: switchTab(modelData.tab)
+                    }
+                }
+            }
+
+            // Dynamic Plugin Tabs (e.g. Noron plugin loaded from plugins/)
+            Rectangle {
+                Layout.fillWidth: true
+                height: 1
+                color: "#22ffffff"
+                visible: plugins.length > 0
+            }
+
+            Repeater {
+                model: plugins
+                delegate: Rectangle {
+                    property string pTab: "plugin:" + modelData.id
+                    Layout.fillWidth: true
+                    height: 44
+                    radius: 12
+                    color: currentTab === pTab ? "#38a855f7" : (pMa.containsMouse ? "#1affffff" : "transparent")
+                    border.color: currentTab === pTab ? "#80c084fc" : "transparent"
+                    border.width: 1
+                    Behavior on color { ColorAnimation { duration: 150 } }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: modelData.name
+                        color: currentTab === pTab ? "#e9d5ff" : "#cbd5e1"
+                        font.pixelSize: 12
+                        font.bold: currentTab === pTab
+                        elide: Text.ElideRight
+                        width: parent.width - 8
+                        horizontalAlignment: Text.AlignHCenter
+                    }
+                    MouseArea {
+                        id: pMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: switchTab(pTab)
                     }
                 }
             }
@@ -255,225 +540,446 @@ ApplicationWindow {
         }
     }
 
-    // Main content area
+    // Main Content Area
     Item {
         id: mainArea
         anchors {
             left: sidebar.right; right: parent.right
-            top: parent.top; bottom: bottomDrawer.top
+            top: parent.top
+            bottom: bottomDrawer.visible ? bottomDrawer.top : parent.bottom
             margins: 18
         }
 
-        // TAB 0: Home - Two big frosted glass game cards (SDEZ / SDGB)
-        RowLayout {
-            anchors.fill: parent
-            spacing: 22
-            visible: currentTab === 0
+        // TAB: 启动游戏 (Home)
+        Item {
+            id: launchPage
+            width: parent.width
+            height: parent.height
+            property bool active: currentTab === "launch"
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            y: active ? 0 : 14
+            Behavior on opacity { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
-            Repeater {
-                model: [
-                    { id: "sdez", title: "SDEZ", subtitle: "maimai DX 国际/日版", accent: "#38bdf8" },
-                    { id: "sdgb", title: "SDGB", subtitle: "舞萌 DX 国服", accent: "#f472b6" }
-                ]
-                delegate: Item {
-                    id: cardWrap
-                    Layout.fillWidth: true
-                    Layout.fillHeight: true
-                    property bool hovered: cardMa.containsMouse
-                    property bool isThisRunning: gameRunning && runningProfile === modelData.id
+            // Empty State (matches user sketch: centered "+" button + 选择游戏目录)
+            Item {
+                anchors.fill: parent
+                visible: validProfiles.length === 0
 
-                    scale: hovered ? 1.018 : 1.0
-                    Behavior on scale { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                GlassPanel {
+                    anchors.centerIn: parent
+                    width: 440
+                    height: 230
+                    radius: 26
+                    blurSource: blurredBg
+                    tintColor: emptyMa.containsMouse ? "#5e1e293b" : "#4a0f172a"
+                    borderColor: emptyMa.containsMouse ? "#8038bdf8" : "#33ffffff"
 
-                    // Outer glow behind card
-                    Rectangle {
-                        anchors.fill: glassCard
-                        anchors.margins: -3
-                        radius: glassCard.radius + 3
-                        color: "transparent"
-                        border.color: isThisRunning ? "#ef4444" : modelData.accent
-                        border.width: hovered || isThisRunning ? 2 : 0
-                        opacity: hovered || isThisRunning ? 0.65 : 0.0
-                        Behavior on opacity { NumberAnimation { duration: 200 } }
+                    ColumnLayout {
+                        anchors.centerIn: parent
+                        spacing: 16
+
+                        Rectangle {
+                            Layout.alignment: Qt.AlignHCenter
+                            width: 64; height: 64; radius: 16
+                            color: "#22ffffff"
+                            border.color: "#55ffffff"
+                            Text {
+                                anchors.centerIn: parent
+                                text: "+"
+                                color: "#f8fafc"
+                                font.pixelSize: 34
+                            }
+                        }
+                        Text {
+                            Layout.alignment: Qt.AlignHCenter
+                            text: "选择游戏目录"
+                            color: "#f8fafc"
+                            font.pixelSize: 18
+                            font.bold: true
+                        }
+                        Text {
+                            Layout.alignment: Qt.AlignHCenter
+                            text: "请将sinmai, amdeamon及相关文件放在Package目录下并打开"
+                            color: "#94a3b8"
+                            font.pixelSize: 12
+                        }
                     }
 
-                    Rectangle {
-                        id: glassCard
+                    MouseArea {
+                        id: emptyMa
                         anchors.fill: parent
-                        radius: 26
-                        color: hovered ? "#551e293b" : "#400f172a"
-                        border.color: hovered ? "#66ffffff" : "#26ffffff"
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: chooseGameDir()
+                    }
+                }
+            }
+
+            // Populated State: Top-right add button + side-by-side frosted-glass game cards
+            ColumnLayout {
+                anchors.fill: parent
+                spacing: 12
+                visible: validProfiles.length > 0
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Item { Layout.fillWidth: true }
+                    Rectangle {
+                        width: 126; height: 34; radius: 12
+                        color: addDirMa.containsMouse ? "#551e293b" : "#400f172a"
+                        border.color: addDirMa.containsMouse ? themeAccentBorder : "#33ffffff"
                         border.width: 1
-                        Behavior on color { ColorAnimation { duration: 180 } }
-
-                        ColumnLayout {
+                        Behavior on color { ColorAnimation { duration: 150 } }
+                        Text {
                             anchors.centerIn: parent
-                            spacing: 24
-                            width: parent.width * 0.78
+                            text: "+ 添加游戏目录"
+                            color: addDirMa.containsMouse ? themeAccentText : "#e2e8f0"
+                            font.pixelSize: 12
+                            font.bold: true
+                        }
+                        MouseArea {
+                            id: addDirMa
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: chooseGameDir()
+                        }
+                    }
+                }
 
-                            // Circular Game Logo with glow
-                            Rectangle {
-                                Layout.alignment: Qt.AlignHCenter
-                                width: 144; height: 144; radius: 72
-                                color: "#22ffffff"
-                                border.color: modelData.accent
-                                border.width: 2.5
+                // Keep upper & center viewport completely open so the background shines unobstructed
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                }
 
-                                Rectangle {
-                                    anchors.centerIn: parent
-                                    width: 124; height: 124; radius: 62
-                                    gradient: Gradient {
-                                        GradientStop { position: 0.0; color: modelData.accent }
-                                        GradientStop { position: 1.0; color: "#1e293b" }
-                                    }
-                                    Text {
-                                        anchors.centerIn: parent
-                                        text: modelData.title
-                                        color: "#ffffff"
-                                        font.pixelSize: 28
-                                        font.bold: true
-                                        font.letterSpacing: 2
-                                    }
-                                }
-                            }
+                // Bottom-docked frosted-glass launch bar (version pills on left + primary launch button on right)
+                GlassPanel {
+                    Layout.fillWidth: true
+                    height: 98
+                    radius: 22
+                    blurSource: blurredBg
+                    tintColor: "#660f172a"
+                    borderColor: "#38ffffff"
 
-                            // Card text box
-                            Rectangle {
-                                Layout.fillWidth: true
-                                height: 92
-                                radius: 16
-                                color: "#33090d16"
-                                border.color: "#22ffffff"
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.leftMargin: 16
+                        anchors.rightMargin: 16
+                        spacing: 14
 
-                                ColumnLayout {
-                                    anchors.centerIn: parent
-                                    spacing: 6
-                                    Text {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        text: modelData.subtitle
-                                        color: "#f8fafc"
-                                        font.pixelSize: 18
-                                        font.bold: true
-                                    }
-                                    Text {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        text: isThisRunning ? "运行中 — 点击强制停止" : ("点击启动 (" + optMode.toUpperCase() + " / 显示器 " + optMonitor + ")")
-                                        color: isThisRunning ? "#fca5a5" : "#94a3b8"
-                                        font.pixelSize: 13
+                        Flickable {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            contentWidth: verRow.width
+                            contentHeight: height
+                            clip: true
+                            boundsBehavior: Flickable.StopAtBounds
+
+                            Row {
+                                id: verRow
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 12
+
+                                Repeater {
+                                    model: validProfiles
+                                    delegate: Rectangle {
+                                        property bool isSelected: selectedProfileId === modelData.id
+                                        property bool isThisRunning: gameRunning && runningProfile === modelData.id
+                                        property string logoUrl: backend.resolveGameLogo(modelData.game_id || modelData.id, modelData.version || "")
+                                        width: 224
+                                        height: 68
+                                        radius: 16
+                                        color: isSelected ? themeAccentSoft : (verMa.containsMouse ? "#28ffffff" : "#33090d16")
+                                        border.color: isThisRunning ? "#ef4444" : (isSelected ? themeAccent : "#26ffffff")
+                                        border.width: isSelected || isThisRunning ? 1.8 : 1
+                                        scale: verMa.pressed ? 0.97 : (verMa.containsMouse ? 1.02 : 1.0)
+                                        Behavior on color { ColorAnimation { duration: 150 } }
+                                        Behavior on border.color { ColorAnimation { duration: 150 } }
+                                        Behavior on scale { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 10
+                                            anchors.rightMargin: 12
+                                            spacing: 10
+
+                                            Item {
+                                                width: 82
+                                                height: 50
+                                                Image {
+                                                    anchors.fill: parent
+                                                    source: logoUrl
+                                                    fillMode: Image.PreserveAspectFit
+                                                    smooth: true
+                                                    mipmap: true
+                                                    visible: logoUrl !== ""
+                                                }
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    visible: logoUrl === ""
+                                                    text: modelData.id.toUpperCase()
+                                                    color: "#f8fafc"
+                                                    font.pixelSize: 16
+                                                    font.bold: true
+                                                }
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 2
+                                                Text {
+                                                    text: modelData.id.toUpperCase()
+                                                    color: isSelected ? "#ffffff" : "#e2e8f0"
+                                                    font.pixelSize: 15
+                                                    font.bold: true
+                                                }
+                                                Text {
+                                                    text: isThisRunning ? "运行中" : (modelData.version ? ("v" + modelData.version) : "已就绪")
+                                                    color: isThisRunning ? "#fca5a5" : (isSelected ? themeAccentText : "#94a3b8")
+                                                    font.pixelSize: 12
+                                                }
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: verMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: selectedProfileId = modelData.id
+                                            onDoubleClicked: {
+                                                selectedProfileId = modelData.id
+                                                launchGame(modelData.id)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        MouseArea {
-                            id: cardMa
-                            anchors.fill: parent
-                            hoverEnabled: true
-                            cursorShape: Qt.PointingHandCursor
-                            onClicked: launchGame(modelData.id)
+                        // Primary Glowing Launch / Stop Button
+                        Item {
+                            width: 174
+                            height: 60
+                            scale: launchBtnMa.pressed ? 0.96 : (launchBtnMa.containsMouse ? 1.03 : 1.0)
+                            Behavior on scale { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
+
+                            Rectangle {
+                                anchors.fill: launchBtnRect
+                                anchors.margins: -3
+                                radius: launchBtnRect.radius + 3
+                                color: "transparent"
+                                border.color: gameRunning ? "#ef4444" : themeAccent
+                                border.width: 2
+                                opacity: launchBtnMa.containsMouse || gameRunning ? 0.75 : 0.30
+                                Behavior on opacity { NumberAnimation { duration: 160 } }
+                            }
+
+                            Rectangle {
+                                id: launchBtnRect
+                                anchors.fill: parent
+                                radius: 16
+                                gradient: Gradient {
+                                    orientation: Gradient.Horizontal
+                                    GradientStop { position: 0.0; color: gameRunning ? "#ef4444" : themeAccent }
+                                    GradientStop { position: 1.0; color: gameRunning ? "#b91c1c" : (themeId === "default" ? "#6366f1" : "#f97316") }
+                                }
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: gameRunning ? "强制停止" : "启动游戏"
+                                    color: gameRunning ? "#ffffff" : "#0b1120"
+                                    font.pixelSize: 16
+                                    font.bold: true
+                                    font.letterSpacing: 1
+                                }
+                            }
+
+                            MouseArea {
+                                id: launchBtnMa
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    var target = selectedProfileId || (validProfiles.length > 0 ? validProfiles[0].id : "")
+                                    if (target) launchGame(target)
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // TAB 1: Noron quick status & outer button monitor
-        Rectangle {
-            anchors.fill: parent
+        // TAB: 版本设置
+        GlassPanel {
+            id: versionsPage
+            width: parent.width
+            height: parent.height
             radius: 22
-            color: "#480f172a"
-            border.color: "#26ffffff"
-            visible: currentTab === 1
+            blurSource: blurredBg
+            tintColor: "#540f172a"
+            borderColor: "#33ffffff"
+            property bool active: currentTab === "versions"
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            y: active ? 0 : 14
+            Behavior on opacity { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
             ColumnLayout {
                 anchors.fill: parent
                 anchors.margins: 22
-                spacing: 16
+                spacing: 14
 
                 RowLayout {
                     Layout.fillWidth: true
-                    Text {
-                        text: "ADX3 / Noron 调试面板"
-                        color: "#f8fafc"
-                        font.pixelSize: 20
-                        font.bold: true
-                    }
+                    Text { text: "版本设置"; color: "#f8fafc"; font.pixelSize: 20; font.bold: true }
                     Item { Layout.fillWidth: true }
-                    Button {
-                        text: noronConnected ? "断开设备" : "连接 ADX3"
-                        onClicked: {
-                            if (noronConnected) {
-                                rpc("noron_disconnect", {}, function() { noronConnected = false })
-                            } else {
-                                rpc("noron_connect", {}, function(ok, data, err) {
-                                    if (ok) noronConnected = true
-                                    else logBuffer += "[Noron 连接失败] " + err + "\n"
-                                })
-                            }
-                        }
-                    }
+                    GlassButton { text: "+ 选择游戏目录"; onClicked: chooseGameDir() }
+                    GlassButton { text: "刷新"; onClicked: refreshState() }
                 }
 
-                Text {
-                    text: touchSerialText
-                    color: "#cbd5e1"
-                    font.pixelSize: 13
-                }
-
-                Text {
-                    text: "外键实时状态 (1 ~ 8):"
-                    color: "#94a3b8"
-                    font.pixelSize: 13
-                }
-
-                Row {
+                ListView {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
                     spacing: 10
-                    Repeater {
-                        model: ["BTN1","BTN2","BTN3","BTN4","BTN5","BTN6","BTN7","BTN8"]
-                        delegate: Rectangle {
-                            property bool active: pressedKeys.indexOf(modelData) !== -1
-                            width: 54; height: 40; radius: 10
-                            color: active ? "#ffbb5b" : "#331e293b"
-                            border.color: active ? "#f59e0b" : "#33ffffff"
-                            Behavior on color { ColorAnimation { duration: 70 } }
-                            Text {
-                                anchors.centerIn: parent
-                                text: modelData.replace("BTN", "")
-                                color: active ? "#090d16" : "#e2e8f0"
-                                font.bold: true
+                    clip: true
+                    model: profiles
+                    delegate: Rectangle {
+                        width: ListView.view.width
+                        height: 64
+                        radius: 14
+                        color: "#331e293b"
+                        border.color: modelData.exists ? "#4438bdf8" : "#33ef4444"
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.margins: 14
+                            spacing: 12
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Text {
+                                    text: modelData.id.toUpperCase() + (modelData.exists ? " (就绪)" : " (未找到 Sinmai/amdaemon)")
+                                    color: modelData.exists ? "#f8fafc" : "#fca5a5"
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: modelData.path
+                                    color: "#94a3b8"
+                                    font.pixelSize: 12
+                                    elide: Text.ElideMiddle
+                                    Layout.fillWidth: true
+                                }
+                            }
+                            GlassButton {
+                                text: "还原配置"
+                                onClicked: rpc("launcher_restore", { profile: modelData.id }, function() { refreshState() })
                             }
                         }
                     }
                 }
-
-                Text {
-                    text: "触摸区域: " + (touchingZones.length ? touchingZones.join(", ").toUpperCase() : "(无)")
-                    color: "#7dd3fc"
-                    font.pixelSize: 14
-                }
-
-                Item { Layout.fillHeight: true }
             }
         }
 
-        // TAB 2: Logs
-        Rectangle {
-            anchors.fill: parent
+        // TAB: 应用设置 (主题外观 + 插件管理 + 运行日志)
+        GlassPanel {
+            id: settingsPage
+            width: parent.width
+            height: parent.height
             radius: 22
-            color: "#480f172a"
-            border.color: "#26ffffff"
-            visible: currentTab === 2
+            blurSource: blurredBg
+            tintColor: "#540f172a"
+            borderColor: "#33ffffff"
+            property bool active: currentTab === "settings"
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            y: active ? 0 : 14
+            Behavior on opacity { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: 18
-                spacing: 10
+                anchors.margins: 20
+                spacing: 12
 
                 RowLayout {
                     Layout.fillWidth: true
-                    Text { text: "运行日志"; color: "#f8fafc"; font.pixelSize: 18; font.bold: true }
+                    Text { text: "应用设置与插件"; color: "#f8fafc"; font.pixelSize: 20; font.bold: true }
                     Item { Layout.fillWidth: true }
-                    Button { text: "清空日志"; onClicked: logBuffer = "" }
+                    GlassButton { text: "重新扫描插件"; accentColor: themeAccent; onClicked: reloadPlugins() }
+                    GlassButton { text: "清空日志"; accentColor: themeAccent; onClicked: logBuffer = "" }
+                }
+
+                // Theme Switcher
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 62
+                    radius: 14
+                    color: "#33090d16"
+                    border.color: "#26ffffff"
+
+                    RowLayout {
+                        anchors.fill: parent
+                        anchors.margins: 12
+                        spacing: 10
+                        Text { text: "主题:"; color: "#cbd5e1"; font.pixelSize: 13; font.bold: true }
+
+                        GlassButton {
+                            text: "默认主题"
+                            accentColor: "#38bdf8"
+                            opacity: themeId === "default" ? 1.0 : 0.65
+                            onClicked: setTheme("default")
+                        }
+                        Repeater {
+                            model: themes
+                            delegate: GlassButton {
+                                text: modelData.name
+                                accentColor: modelData.accent || "#fdba74"
+                                opacity: themeId === modelData.id ? 1.0 : 0.65
+                                onClicked: setTheme(modelData.id)
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+
+                        GlassButton {
+                            text: "刷新主题"
+                            accentColor: themeAccent
+                            onClicked: reloadThemes()
+                        }
+                        GlassButton {
+                            text: "更换背景图"
+                            accentColor: themeAccent
+                            visible: themeId !== "default"
+                            onClicked: {
+                                var p = backend.pickImageFile("选择主题背景图")
+                                if (p) { customBgPath = p; saveUiSettings() }
+                            }
+                        }
+                        GlassButton {
+                            text: "更换左上角 Logo"
+                            accentColor: themeAccent
+                            visible: themeId !== "default"
+                            onClicked: {
+                                var p = backend.pickImageFile("选择左上角 Logo")
+                                if (p) { customLogoPath = p; saveUiSettings() }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: plugins.length > 0
+                        ? ("已加载插件 (" + plugins.length + "): " + plugins.map(function(p) { return p.name + " v" + p.version }).join("、"))
+                        : "当前未安装插件（可将 Noron 等插件放入 plugins/ 目录，该目录已在 .gitignore 中忽略）"
+                    color: "#94a3b8"
+                    font.pixelSize: 13
+                    wrapMode: Text.Wrap
+                    Layout.fillWidth: true
                 }
 
                 ScrollView {
@@ -490,16 +996,47 @@ ApplicationWindow {
                 }
             }
         }
+
+        // Dynamic Plugin Page Loader
+        Loader {
+            id: pluginLoader
+            width: parent.width
+            height: parent.height
+            property bool active: currentTab.indexOf("plugin:") === 0
+            visible: opacity > 0.01
+            opacity: active ? 1.0 : 0.0
+            y: active ? 0 : 14
+            Behavior on opacity { NumberAnimation { duration: 210; easing.type: Easing.OutCubic } }
+            Behavior on y { NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+            source: {
+                if (currentTab.indexOf("plugin:") !== 0) return ""
+                var targetId = currentTab.slice(7)
+                for (var i = 0; i < plugins.length; i++) {
+                    if (plugins[i].id === targetId) return plugins[i].qmlUrl
+                }
+                return ""
+            }
+            onLoaded: {
+                if (item && item.hasOwnProperty("hostWindow")) {
+                    item.hostWindow = root
+                }
+                if (item && item.hasOwnProperty("blurSource")) {
+                    item.blurSource = blurredBg
+                }
+            }
+        }
     }
 
-    // Bottom collapsible Advanced Settings drawer (collapsed by default)
-    Rectangle {
+    // Bottom Collapsible Advanced Launch Settings Drawer (launch page only, collapsed by default)
+    GlassPanel {
         id: bottomDrawer
+        visible: currentTab === "launch"
         anchors { left: sidebar.right; right: parent.right; bottom: parent.bottom; leftMargin: 18; rightMargin: 18; bottomMargin: 12 }
-        height: drawerOpen ? 200 : 40
+        height: drawerOpen ? 196 : 40
         radius: 18
-        color: "#66111827"
-        border.color: "#33ffffff"
+        blurSource: blurredBg
+        tintColor: "#700f172a"
+        borderColor: "#38ffffff"
         clip: true
         Behavior on height { NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
 
@@ -508,27 +1045,41 @@ ApplicationWindow {
             anchors.margins: 8
             spacing: 10
 
-            // Handle bar with centered ^ toggle
             Item {
                 Layout.fillWidth: true
                 height: 24
-
-                Row {
+                RowLayout {
                     anchors.centerIn: parent
-                    spacing: 8
-                    Text {
-                        text: drawerOpen ? "∨" : "∧"
-                        color: "#7dd3fc"
-                        font.pixelSize: 16
-                        font.bold: true
+                    spacing: 6
+                    Canvas {
+                        id: chevronIcon
+                        width: 14
+                        height: 12
+                        Layout.alignment: Qt.AlignVCenter
+                        rotation: drawerOpen ? 180 : 0
+                        Behavior on rotation { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
+                        onPaint: {
+                            var ctx = getContext("2d")
+                            ctx.reset()
+                            ctx.strokeStyle = themeAccentText.toString()
+                            ctx.lineWidth = 2.0
+                            ctx.lineCap = "round"
+                            ctx.lineJoin = "round"
+                            ctx.beginPath()
+                            ctx.moveTo(2.5, 8.2)
+                            ctx.lineTo(7.0, 3.8)
+                            ctx.lineTo(11.5, 8.2)
+                            ctx.stroke()
+                        }
                     }
                     Text {
+                        Layout.alignment: Qt.AlignVCenter
                         text: "高级启动设置"
                         color: "#cbd5e1"
                         font.pixelSize: 12
+                        verticalAlignment: Text.AlignVCenter
                     }
                 }
-
                 MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
@@ -536,50 +1087,63 @@ ApplicationWindow {
                 }
             }
 
-            // Drawer content
-            GridLayout {
+            ColumnLayout {
                 Layout.fillWidth: true
-                Layout.leftMargin: 12
-                Layout.rightMargin: 12
-                columns: 4
-                columnSpacing: 16
-                rowSpacing: 10
+                Layout.leftMargin: 16
+                Layout.rightMargin: 16
+                Layout.topMargin: 4
+                spacing: 14
                 visible: drawerOpen
 
                 RowLayout {
-                    Text { text: "模式:"; color: "#94a3b8" }
-                    ComboBox {
-                        model: ["cab", "debug"]
-                        onCurrentTextChanged: optMode = currentText
-                    }
-                }
-                RowLayout {
-                    Text { text: "显示器:"; color: "#94a3b8" }
-                    SpinBox {
-                        from: 1; to: 8; value: optMonitor
-                        onValueChanged: optMonitor = value
-                    }
-                }
-                RowLayout {
-                    Layout.columnSpan: 2
                     Layout.fillWidth: true
-                    Text { text: "Proton:"; color: "#94a3b8" }
-                    ComboBox {
+                    spacing: 20
+
+                    RowLayout {
+                        spacing: 8
+                        Text { text: "模式:"; color: "#94a3b8"; font.pixelSize: 13 }
+                        GlassComboBox {
+                            implicitWidth: 112
+                            model: ["cab", "debug"]
+                            onCurrentTextChanged: optMode = currentText
+                        }
+                    }
+                    RowLayout {
+                        spacing: 8
+                        Text { text: "显示器:"; color: "#94a3b8"; font.pixelSize: 13 }
+                        GlassSpinBox {
+                            implicitWidth: 108
+                            from: 1; to: 8; value: optMonitor
+                            onValueChanged: optMonitor = value
+                        }
+                    }
+                    RowLayout {
                         Layout.fillWidth: true
-                        model: protonVersions
-                        textRole: "name"
-                        onActivated: function(idx) {
-                            if (protonVersions[idx]) {
-                                rpc("launcher_set_proton", { path: protonVersions[idx].path }, function() { refreshState() })
+                        spacing: 8
+                        Text { text: "Proton:"; color: "#94a3b8"; font.pixelSize: 13 }
+                        GlassComboBox {
+                            Layout.fillWidth: true
+                            model: protonVersions
+                            textRole: "name"
+                            onActivated: function(idx) {
+                                if (protonVersions[idx]) {
+                                    rpc("launcher_set_proton", { path: protonVersions[idx].path }, function() { refreshState() })
+                                }
                             }
                         }
                     }
                 }
 
-                CheckBox { text: "无边框"; checked: optBorderless; onToggled: optBorderless = checked }
-                CheckBox { text: "虚拟读卡器"; checked: optVirtualAime; onToggled: optVirtualAime = checked }
-                CheckBox { text: "虚拟触摸"; checked: optDummyTouch; onToggled: optDummyTouch = checked }
-                CheckBox { text: "Wayland"; checked: optWayland; onToggled: optWayland = checked }
+                GridLayout {
+                    Layout.fillWidth: true
+                    columns: 4
+                    uniformCellWidths: true
+                    columnSpacing: 16
+                    GlassCheckBox { text: "无边框"; accentColor: themeAccent; checked: optBorderless; onToggled: optBorderless = checked }
+                    GlassCheckBox { text: "虚拟读卡器"; accentColor: themeAccent; checked: optVirtualAime; onToggled: optVirtualAime = checked }
+                    GlassCheckBox { text: "虚拟触摸"; accentColor: themeAccent; checked: optDummyTouch; onToggled: optDummyTouch = checked }
+                    GlassCheckBox { text: "Wayland"; accentColor: themeAccent; checked: optWayland; onToggled: optWayland = checked }
+                }
             }
         }
     }
