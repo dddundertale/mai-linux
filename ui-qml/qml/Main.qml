@@ -123,6 +123,17 @@ ApplicationWindow {
         })
     }
 
+    function appendLog(line) {
+        if (!line) return
+        var next = logBuffer + line + "\n"
+        if (next.length > 18000) {
+            next = next.slice(next.length - 14000)
+            var nl = next.indexOf("\n")
+            if (nl > 0) next = next.slice(nl + 1)
+        }
+        logBuffer = next
+    }
+
     Connections {
         target: backend
         function onRpcResponse(rid, ok, dataJson, err) {
@@ -140,7 +151,7 @@ ApplicationWindow {
             var p = {}
             try { p = JSON.parse(payloadJson) } catch (e) {}
             if (name === "launcher_log") {
-                logBuffer += (p.line || "") + "\n"
+                appendLog(p.line || "")
             } else if (name === "launcher_stopped") {
                 refreshState()
             } else {
@@ -281,8 +292,8 @@ ApplicationWindow {
             Image {
                 width: parent.width + 44
                 height: parent.height + 44
-                x: -22 - (themeParallax ? pointerNormX * 16 : 0)
-                y: -22 - (themeParallax ? pointerNormY * 12 : 0)
+                x: -22 - (themeParallax && !gameRunning ? pointerNormX * 16 : 0)
+                y: -22 - (themeParallax && !gameRunning ? pointerNormY * 12 : 0)
                 source: resolvedBgUrl
                 fillMode: Image.PreserveAspectCrop
                 smooth: true
@@ -295,65 +306,6 @@ ApplicationWindow {
                 color: "#580c0a09"
             }
         }
-
-        // Subtle snowfall overlay for themes with snow: true
-        Canvas {
-            id: snowCanvas
-            anchors.fill: parent
-            visible: themeSnow
-            property var flakes: []
-            property real tick: 0
-
-            function initFlakes() {
-                var arr = []
-                for (var i = 0; i < 38; i++) {
-                    arr.push({
-                        x: Math.random() * Math.max(root.width, 1120),
-                        y: Math.random() * Math.max(root.height, 700),
-                        r: 1.4 + Math.random() * 2.6,
-                        vy: 0.35 + Math.random() * 0.65,
-                        vx: (Math.random() - 0.5) * 0.25,
-                        phase: Math.random() * Math.PI * 2,
-                        alpha: 0.22 + Math.random() * 0.40
-                    })
-                }
-                flakes = arr
-            }
-
-            Component.onCompleted: initFlakes()
-
-            Timer {
-                interval: 33
-                running: snowCanvas.visible && root.visible
-                repeat: true
-                onTriggered: {
-                    snowCanvas.tick += 0.03
-                    var w = snowCanvas.width
-                    var h = snowCanvas.height
-                    for (var i = 0; i < snowCanvas.flakes.length; i++) {
-                        var f = snowCanvas.flakes[i]
-                        f.y += f.vy
-                        f.x += f.vx + Math.sin(snowCanvas.tick + f.phase) * 0.22
-                        if (f.y > h + 6) { f.y = -6; f.x = Math.random() * w }
-                        if (f.x < -6) f.x = w + 6
-                        if (f.x > w + 6) f.x = -6
-                    }
-                    snowCanvas.requestPaint()
-                }
-            }
-
-            onPaint: {
-                var ctx = getContext("2d")
-                ctx.reset()
-                for (var i = 0; i < flakes.length; i++) {
-                    var f = flakes[i]
-                    ctx.beginPath()
-                    ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2)
-                    ctx.fillStyle = "rgba(255, 250, 245, " + f.alpha.toFixed(2) + ")"
-                    ctx.fill()
-                }
-            }
-        }
     }
 
     MultiEffect {
@@ -361,9 +313,53 @@ ApplicationWindow {
         anchors.fill: bgLayer
         source: bgLayer
         blurEnabled: true
-        blurMax: 64
-        blur: 0.92
+        blurMax: 32
+        blur: 0.85
         visible: false
+    }
+
+    // GPU-native snowfall overlay (outside bgLayer so blurredBg doesn't re-blur every frame)
+    Item {
+        id: snowLayer
+        anchors.fill: parent
+        visible: themeSnow && !gameRunning
+        clip: true
+
+        Repeater {
+            model: 30
+            delegate: Rectangle {
+                property real seed1: ((index * 73 + 19) % 100) / 100.0
+                property real seed2: ((index * 41 + 7) % 100) / 100.0
+                property real baseX: seed1 * root.width
+                property real sway: 12 + seed2 * 22
+                property int fallMs: 9000 + Math.round(seed2 * 9000)
+                width: 3 + (index % 4)
+                height: width
+                radius: width / 2
+                color: "#fffaf5"
+                opacity: 0.24 + seed1 * 0.42
+                x: baseX
+                y: -10
+
+                SequentialAnimation on y {
+                    running: snowLayer.visible && root.visible
+                    loops: Animation.Infinite
+                    PauseAnimation { duration: (index * 370) % 6000 }
+                    NumberAnimation {
+                        from: -10
+                        to: root.height + 10
+                        duration: fallMs
+                    }
+                }
+
+                SequentialAnimation on x {
+                    running: snowLayer.visible && root.visible
+                    loops: Animation.Infinite
+                    NumberAnimation { to: baseX + sway; duration: 3200 + (index % 5) * 500; easing.type: Easing.InOutSine }
+                    NumberAnimation { to: baseX - sway; duration: 3200 + (index % 5) * 500; easing.type: Easing.InOutSine }
+                }
+            }
+        }
     }
 
     // Left slim sidebar: circular logo, 启动游戏, 版本设置, 应用设置, [loaded plugins...], bottom 退出

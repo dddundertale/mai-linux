@@ -956,10 +956,17 @@ impl GameLauncher {
                             if let Ok(n) = f.read_to_string(&mut chunk) {
                                 if n > 0 {
                                     *pos += n as u64;
-                                    for line in chunk.lines() {
+                                    let lines: Vec<&str> = chunk.lines().collect();
+                                    let start = lines.len().saturating_sub(40);
+                                    let batched = lines[start..]
+                                        .iter()
+                                        .map(|l| format!("[{tag}] {l}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    if !batched.is_empty() {
                                         tail_emit(
                                             "launcher_log",
-                                            serde_json::json!({ "line": format!("[{tag}] {line}") }),
+                                            serde_json::json!({ "line": batched }),
                                         );
                                     }
                                 }
