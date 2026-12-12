@@ -733,7 +733,7 @@ ApplicationWindow {
                                                     font.bold: true
                                                 }
                                                 Text {
-                                                    text: isThisRunning ? "运行中" : (modelData.version ? ("v" + modelData.version) : "已就绪")
+                                                    text: isThisRunning ? "运行中" : (modelData.display_version || (modelData.version ? ("Ver." + modelData.version) : "已就绪"))
                                                     color: isThisRunning ? "#fca5a5" : (isSelected ? themeAccentText : "#94a3b8")
                                                     font.pixelSize: 12
                                                 }

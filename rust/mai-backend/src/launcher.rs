@@ -49,6 +49,7 @@ pub struct GameProfileInfo {
     pub writable: bool,
     pub game_id: String,
     pub version: String,
+    pub display_version: String,
     pub amdaemon_configs: Vec<String>,
     pub sinmai_args: Vec<String>,
     pub has_backups: bool,
@@ -62,7 +63,18 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     Some(xml[start..end].trim().to_string())
 }
 
-fn detect_game_id_and_version(pkg: &Path, profile_id: &str) -> (String, String) {
+fn parse_version_xml(xml: &str) -> Option<(u32, u32, u32)> {
+    let ver_start = xml.find("<version>")?;
+    let slice = &xml[ver_start..];
+    let maj = extract_xml_tag(slice, "major")?.parse::<u32>().ok()?;
+    let min = extract_xml_tag(slice, "minor")?.parse::<u32>().ok()?;
+    let rel = extract_xml_tag(slice, "release")
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((maj, min, rel))
+}
+
+fn detect_game_id_and_version(pkg: &Path, profile_id: &str) -> (String, String, String) {
     let mut game_id = None;
     if let Ok(ini) = fs::read_to_string(pkg.join("segatools.ini")) {
         for line in ini.lines() {
@@ -92,28 +104,48 @@ fn detect_game_id_and_version(pkg: &Path, profile_id: &str) -> (String, String) 
         }
     });
 
-    let mut version = String::new();
-    for rel in [
-        "Sinmai_Data/StreamingAssets/A000/DataConfig.xml",
-        "Sinmai_Data/StreamingAssets/RomConfig.xml",
-    ] {
-        if let Ok(xml) = fs::read_to_string(pkg.join(rel)) {
-            if let Some(ver_start) = xml.find("<version>") {
-                let slice = &xml[ver_start..];
-                if let (Some(maj), Some(min)) = (
-                    extract_xml_tag(slice, "major"),
-                    extract_xml_tag(slice, "minor"),
-                ) {
-                    if let (Ok(m1), Ok(m2)) = (maj.parse::<u32>(), min.parse::<u32>()) {
-                        version = format!("{m1}.{m2:02}");
-                        break;
+    let mut best_ver: Option<(u32, u32, u32)> = None;
+    let sa_dir = pkg.join("Sinmai_Data/StreamingAssets");
+    if let Ok(entries) = fs::read_dir(&sa_dir) {
+        for entry in entries.flatten() {
+            let dc = entry.path().join("DataConfig.xml");
+            if dc.is_file() {
+                if let Ok(xml) = fs::read_to_string(&dc) {
+                    if let Some(v) = parse_version_xml(&xml) {
+                        if best_ver.map_or(true, |cur| v > cur) {
+                            best_ver = Some(v);
+                        }
                     }
                 }
             }
         }
     }
+    if best_ver.is_none() {
+        if let Ok(xml) = fs::read_to_string(sa_dir.join("RomConfig.xml")) {
+            best_ver = parse_version_xml(&xml);
+        }
+    }
 
-    (resolved_id, version)
+    let (version, display_version) = if let Some((maj, min, rel)) = best_ver {
+        let region_tag = match resolved_id.as_str() {
+            "sdgb" => "CN",
+            "sdga" => "EX",
+            _ => "JP",
+        };
+        let suffix = if rel >= 1 && rel <= 26 {
+            format!("-{}", (b'A' + (rel as u8 - 1)) as char)
+        } else {
+            String::new()
+        };
+        (
+            format!("{maj}.{min:02}"),
+            format!("Ver.{region_tag}{maj}.{min:02}{suffix}"),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+
+    (resolved_id, version, display_version)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -423,10 +455,10 @@ impl GameLauncher {
                     })
                     .unwrap_or_default();
                 let has_backups = Self::find_backups(&pkg).is_empty() == false;
-                let (game_id, version) = if exists {
+                let (game_id, version, display_version) = if exists {
                     detect_game_id_and_version(&pkg, id)
                 } else {
-                    (id.to_ascii_lowercase(), String::new())
+                    (id.to_ascii_lowercase(), String::new(), String::new())
                 };
 
                 profiles.push(GameProfileInfo {
@@ -436,6 +468,7 @@ impl GameLauncher {
                     writable,
                     game_id,
                     version,
+                    display_version,
                     amdaemon_configs,
                     sinmai_args,
                     has_backups,
